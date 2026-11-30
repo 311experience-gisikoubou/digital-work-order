@@ -7,6 +7,9 @@
   const CONTROLLER_KEYS = 'dispatch';
   const RESULT_KEYS = 'jobId|status';
   let activeController = null;
+  let activeFinalIssue = null;
+  let pendingActivation = null;
+  let activationSequence = 0;
 
   function isExactController(controller) {
     return controller !== null && typeof controller === 'object' &&
@@ -38,6 +41,7 @@
 
   async function activateDeployment(deploymentUrl) {
     if (activeController) throw new Error('DRIVE_RELAY_SEND_ALREADY_ACTIVE');
+    if (pendingActivation) throw new Error('DRIVE_RELAY_SEND_ACTIVATION_IN_PROGRESS');
     const sessionStore = global.DriveRelaySessionStore;
     const finalIssue = global.DwoFinalIssue;
     if (!sessionStore || !Object.isFrozen(sessionStore) ||
@@ -48,16 +52,28 @@
       throw new Error('DRIVE_RELAY_SEND_FINAL_ISSUE_AUTHORITY_UNAVAILABLE');
     }
 
-    const controller = await sessionStore.activateDeployment(deploymentUrl);
-    if (global.DriveRelaySessionStore !== sessionStore || global.DwoFinalIssue !== finalIssue) {
-      clearFinalIssueProvider(finalIssue);
-      throw new Error('DRIVE_RELAY_SEND_AUTHORITY_CHANGED');
-    }
+    const activation = { id: ++activationSequence, cancelled: false };
+    pendingActivation = activation;
     try {
-      return install(controller);
-    } catch (error) {
-      clearFinalIssueProvider(finalIssue);
-      throw error;
+      const controller = await sessionStore.activateDeployment(deploymentUrl);
+      if (activation.cancelled || pendingActivation !== activation) {
+        clearFinalIssueProvider(finalIssue);
+        throw new Error('DRIVE_RELAY_SEND_ACTIVATION_INVALIDATED');
+      }
+      if (global.DriveRelaySessionStore !== sessionStore || global.DwoFinalIssue !== finalIssue) {
+        clearFinalIssueProvider(finalIssue);
+        throw new Error('DRIVE_RELAY_SEND_AUTHORITY_CHANGED');
+      }
+      try {
+        const result = install(controller);
+        activeFinalIssue = finalIssue;
+        return result;
+      } catch (error) {
+        clearFinalIssueProvider(finalIssue);
+        throw error;
+      }
+    } finally {
+      if (pendingActivation === activation) pendingActivation = null;
     }
   }
 
@@ -73,7 +89,11 @@
   }
 
   function clearControllerAndRender() {
+    if (pendingActivation) pendingActivation.cancelled = true;
+    const finalIssue = activeFinalIssue;
     activeController = null;
+    activeFinalIssue = null;
+    clearFinalIssueProvider(finalIssue);
     if (typeof global.renderOrders === 'function') global.renderOrders();
   }
 

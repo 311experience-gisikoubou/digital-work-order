@@ -125,6 +125,59 @@ test('activation authority replacement or UI install failure clears the final-is
   assert.equal(second.sandbox.DriveRelaySendUi.createButton(ref), null);
 });
 
+test('concurrent activation is rejected without replacing or clearing the pending authority', async () => {
+  const { sandbox, state } = load();
+  let resolveActivation;
+  let activations = 0;
+  const clears = [];
+  const controller = Object.freeze({ dispatch() {} });
+  sandbox.DwoFinalIssue = {
+    setIssuedDriveSessionProviderTrial(value) { clears.push(value); }
+  };
+  sandbox.DriveRelaySessionStore = Object.freeze({
+    activateDeployment() {
+      activations += 1;
+      return new Promise((resolve) => { resolveActivation = resolve; });
+    }
+  });
+
+  const first = sandbox.DriveRelaySendUi.activateDeployment('https://script.google.com/macros/s/first/exec');
+  await assert.rejects(
+    sandbox.DriveRelaySendUi.activateDeployment('https://script.google.com/macros/s/second/exec'),
+    /DRIVE_RELAY_SEND_ACTIVATION_IN_PROGRESS/
+  );
+  assert.equal(activations, 1);
+  assert.deepEqual(clears, []);
+  resolveActivation(controller);
+  assert.equal((await first).available, true);
+  assert.equal(state.renders, 1);
+  assert.ok(sandbox.DriveRelaySendUi.createButton(ref));
+});
+
+test('pagehide invalidates a pending activation and clears only its late provider', async () => {
+  const { sandbox, listeners, state } = load();
+  let resolveActivation;
+  const clears = [];
+  const controller = Object.freeze({ dispatch() {} });
+  sandbox.DwoFinalIssue = {
+    setIssuedDriveSessionProviderTrial(value) { clears.push(value); }
+  };
+  sandbox.DriveRelaySessionStore = Object.freeze({
+    activateDeployment() {
+      return new Promise((resolve) => { resolveActivation = resolve; });
+    }
+  });
+
+  const pending = sandbox.DriveRelaySendUi.activateDeployment('https://script.google.com/macros/s/example/exec');
+  listeners.get('pagehide')();
+  assert.equal(state.renders, 1);
+  assert.equal(sandbox.DriveRelaySendUi.createButton(ref), null);
+  resolveActivation(controller);
+  await assert.rejects(pending, /DRIVE_RELAY_SEND_ACTIVATION_INVALIDATED/);
+  assert.deepEqual(clears, [null]);
+  assert.equal(sandbox.DriveRelaySendUi.createButton(ref), null);
+});
+
 test('explicit confirmation reports relay acceptance separately from lab ACK', async () => {
   const { sandbox, state, toasts } = load();
   const calls = [];
