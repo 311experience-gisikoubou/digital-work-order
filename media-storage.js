@@ -665,6 +665,10 @@
     // Written only after the relay itself reported the exact job. It hides the
     // ref from the unsent list; it is not a lab receipt and deletes nothing.
     const acceptedVersion = 'dwo-drive-relay-accepted-v1', acceptedPrefix = acceptedVersion + ':';
+    function namesStoredJob(note, record) {
+      if (!note || note.version !== acceptedVersion || !/^job_[0-9a-f]{64}$/.test(note.jobId || '')) return false;
+      try { return JSON.parse(record.wire).jobId === note.jobId; } catch (_) { return false; }
+    }
 
     return {
 
@@ -718,8 +722,9 @@
           throw makeError('DRIVE_OUTBOX_CORRUPT');
         }
       },
-      // Unsent inventory for the send screen: opaque refs only. Accepted refs are
-      // skipped by key, so already sent orders never use up the bounded read.
+      // Unsent inventory for the send screen: opaque refs only. An accepted note
+      // hides a ref only when it names the job of the ciphertext stored here.
+      // Accepted and unverifiable records never use up the sendable entries.
       async listUnsentSigned(trustedPairing) {
         const pairing = capturePairing(trustedPairing);
         recoveryCrypto();
@@ -730,16 +735,19 @@
         ]);
         if (keys.length > maxKeys || acceptedKeys.length > maxKeys) throw makeError('DRIVE_OUTBOX_LIST_LIMIT');
         const accepted = new Set(acceptedKeys.map(key => key.slice(acceptedPrefix.length)));
-        const unsent = keys.map(key => key.slice(prefix.length)).filter(ref => !accepted.has(ref));
         const entries = [];
-        let unverifiedCount = 0;
-        for (const ref of unsent.slice(0, maxEntries)) {
+        let unverifiedCount = 0, remainingCount = 0;
+        for (const key of keys) {
+          const ref = key.slice(prefix.length), full = entries.length >= maxEntries;
+          if (full && !accepted.has(ref)) { remainingCount++; continue; }
           try {
-            const verified = await verifySignedRecord(await store.readDriveOutbox(prefix + ref), prefix + ref, ref, pairing);
-            entries.push({workOrderRef:ref,jobId:verified.jobId});
+            const record = await store.readDriveOutbox(key);
+            if (accepted.has(ref) && namesStoredJob(await store.readDriveOutbox(acceptedPrefix + ref), record)) continue;
+            if (full) { remainingCount++; continue; }
+            entries.push({workOrderRef:ref,jobId:(await verifySignedRecord(record, key, ref, pairing)).jobId});
           } catch (_) { unverifiedCount++; }
         }
-        return {entries,unverifiedCount,remainingCount:Math.max(0, unsent.length - maxEntries)};
+        return {entries,unverifiedCount,remainingCount};
       },
       // Bounded synthetic discovery: no page-session storage, plaintext, mutation or send.
       // Never truncate silently or present an unverified entry as recoverable.

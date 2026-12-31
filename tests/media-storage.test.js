@@ -979,7 +979,7 @@ test('Unsent signed inventory returns exact ciphertext, honours the open order b
   // More sent orders than one read may verify must not hide the unsent one.
   const refAt=i=>'dwo:00000000-0000-4000-8000-'+String(i).padStart(12,'0');
   for(let i=0;i<40;i++){
-    db.records.set(prefix+refAt(i),{key:prefix+refAt(i)});
+    db.records.set(prefix+refAt(i),{key:prefix+refAt(i),wire:JSON.stringify({jobId:'job_'+'a'.repeat(64)})});
     await out.markRelayAccepted(refAt(i),'job_'+'a'.repeat(64));
   }
   assert.deepEqual(await out.listUnsentSigned(pairing),listed);
@@ -989,7 +989,7 @@ test('Unsent signed inventory returns exact ciphertext, honours the open order b
   assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:0,remainingCount:0});
   assert.deepEqual(db.records.get(prefix+WORK_ORDER_REF),record,'an accepted ciphertext is kept unchanged');
   for(let i=100;i<140;i++)db.records.set(prefix+refAt(i),{key:prefix+refAt(i)});
-  assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:32,remainingCount:8});
+  assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:40,remainingCount:0});
 });
 
 test('audit 3: an accepted note hides an order only when it names the stored ciphertext job',async()=>{
@@ -1012,4 +1012,25 @@ test('audit 3: an accepted note hides an order only when it names the stored cip
   const key='dwo-drive-outbox-trial-v1:'+WORK_ORDER_REF;
   db.records.set(key,{...db.records.get(key),wire:'{'});
   assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:1,remainingCount:0});
+});
+
+test('audit 4: the list shows 32 sendable orders and counts the rest, wherever unreadable records sort',async()=>{
+  const f=await outboxTrialFixture(), db=makeOutboxTrialDb(), T=require('../media-transfer-package.js'), B=require('../media-receiver-bootstrap.js');
+  const opts={crypto:webcrypto,transferApi:T};
+  const out=S.createDriveOutboxTrial({indexedDB:db.indexedDB,IDBKeyRange:{bound:(lower,upper)=>({lower,upper})},
+    crypto:webcrypto,MediaRelayTransport:f.R,MediaTransferCrypto:f.C});
+  const pairing={sender:{clinicDeviceId:f.sender.clinicDeviceId,signingKeyId:f.sender.signingKeyId,publicJwk:f.sender.publicJwk},
+    recipient:{recipientKeyId:f.recipient.recipientKeyId,publicJwk:f.recipient.publicJwk}};
+  const refAt=(group,i)=>'dwo:0000000'+group+'-0000-4000-8000-'+String(i).padStart(12,'0');
+  for(let i=0;i<34;i++){
+    const ref=refAt(1,i);
+    const pkg=await T.buildPackage(ref,{workOrderRef:ref},[],{...opts,issuedB5Pdf:new Blob(['%PDF-1.7\nsynthetic'],{type:'application/pdf'})});
+    const body=await f.R.buildDriveRelayBody(await f.C.encryptPackage(pkg,f.sender,f.recipient,opts),f.sender,f.recipient,{...opts,bootstrapApi:B});
+    await out.claimSignedRecovery(ref,f.binding,f.sender,f.recipient,body);
+  }
+  for(let i=0;i<40;i++){const key='dwo-drive-outbox-trial-v1:'+refAt(0,i);db.records.set(key,{key});}
+  const list=await out.listUnsentSigned(pairing);
+  assert.deepEqual(list.entries.map(entry=>entry.workOrderRef),Array.from({length:32},(_,i)=>refAt(1,i)));
+  assert.equal(list.unverifiedCount,40);
+  assert.equal(list.remainingCount,2);
 });

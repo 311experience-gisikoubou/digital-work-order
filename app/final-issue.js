@@ -952,6 +952,12 @@
   // cannot create another job.
   const preparingOutboxRefs = new Set();
   async function prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, mode) {
+    return (await openIssuedDriveOutbox(workOrderRef, senderIdentity, recipientPublicInfo, mode)).body;
+  }
+
+  // Also returns the exact issued content the body was matched against, so the
+  // sender can compare it again without waiting.
+  async function openIssuedDriveOutbox(workOrderRef, senderIdentity, recipientPublicInfo, mode) {
     const storage = global.ReferenceMediaStorage;
     if (!storage || typeof storage.createDriveOutboxTrial !== 'function' ||
         !['create','resume','create-signed-recovery'].includes(mode)) throw transferPackageError('TRANSFER_DRIVE_OUTBOX_UNAVAILABLE');
@@ -986,7 +992,7 @@
         }
       }
       await assertCurrent();
-      return body;
+      return { body, snapshot };
     } finally {
       preparingOutboxRefs.delete(workOrderRef);
     }
@@ -1052,19 +1058,25 @@
     issuedDriveSessionProviderTrial = provider;
   }
 
+  // Synchronous on purpose: leaving the page clears the provider.
+  function assertDriveSessionProvider(provider) {
+    if (issuedDriveSessionProviderTrial !== provider) {
+      throw transferPackageError('TRANSFER_DRIVE_SESSION_CHANGED');
+    }
+  }
+
   async function readIssuedDriveSessionTrial(provider) {
     if (typeof provider !== 'function') {
       throw transferPackageError('TRANSFER_DRIVE_SESSION_UNAVAILABLE');
     }
-    if (issuedDriveSessionProviderTrial !== provider) {
-      throw transferPackageError('TRANSFER_DRIVE_SESSION_CHANGED');
-    }
+    assertDriveSessionProvider(provider);
     let session;
     try {
       session = await provider();
     } catch (_) {
       throw transferPackageError('TRANSFER_DRIVE_SESSION_UNAVAILABLE');
     }
+    assertDriveSessionProvider(provider);
     const keys = session && typeof session === 'object' && !Array.isArray(session)
       ? Object.keys(session).sort().join('|') : '';
     if (keys !== 'bridgeCall|recipientPublicInfo|senderIdentity|uploadBearer' ||
@@ -1098,7 +1110,8 @@
       }
       await assertCurrentSession();
       return read();
-    }, read, session.uploadBearer, session.bridgeCall, assertCurrentSession);
+    }, read, session.uploadBearer, session.bridgeCall, assertCurrentSession,
+    () => assertDriveSessionProvider(provider));
     if (result.status === 'RELAY_REPORTED_ACCEPTED') {
       // Best effort: without this note the order merely stays in the unsent list,
       // where another press asks the relay first and never uploads twice.
@@ -1135,14 +1148,26 @@
       throw transferPackageError('TRANSFER_PACKAGE_INVALID_REF');
     }
     const outbox = signedDriveOutbox('resumeSignedRecovery');
-    let binding = null;
+    let binding = null, snapshot = null;
     if (issuedWorkOrderRefs.has(workOrderRef) || isOrderOpenHere(workOrderRef)) {
-      const snapshot = snapshotOrderExcludingStatus(await verifyIssuedRefAuthorization(workOrderRef));
+      snapshot = snapshotOrderExcludingStatus(await verifyIssuedRefAuthorization(workOrderRef));
       if (typeof snapshot !== 'string') throw transferPackageError('TRANSFER_PACKAGE_NOT_ISSUED');
       binding = await driveOutboxBinding(workOrderRef, snapshot,
         JSON.stringify(driveOutboxPublicIdentity(session.senderIdentity, session.recipientPublicInfo)));
     }
-    return outbox.resumeSignedRecovery(workOrderRef, sessionPublicPairing(session), binding);
+    const body = await outbox.resumeSignedRecovery(workOrderRef, sessionPublicPairing(session), binding);
+    return { body, snapshot };
+  }
+
+  // Synchronous on purpose. `snapshot` is the issued content the ciphertext was
+  // matched against, or null for an order whose tab is gone.
+  function assertIssuedContentCurrent(workOrderRef, snapshot) {
+    const open = Array.isArray(state.orders)
+      ? state.orders.filter(order => order && order.workOrderRef === workOrderRef) : [];
+    const current = snapshot === null
+      ? open.length === 0 && !issuedWorkOrderRefs.has(workOrderRef)
+      : open.length === 1 && snapshotOrderExcludingStatus(open[0]) === snapshot;
+    if (!current) throw transferPackageError('TRANSFER_PACKAGE_NOT_ISSUED');
   }
 
   function isOrderOpenHere(workOrderRef) {
@@ -1175,11 +1200,11 @@
   // then may upload only the exact ciphertext already committed to the outbox.
   const dispatchingDriveRefs = new Set();
   async function dispatchIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, uploadBearer, bridgeCall, sessionGuard) {
-    const read = () => prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, 'resume');
+    const read = () => openIssuedDriveOutbox(workOrderRef, senderIdentity, recipientPublicInfo, 'resume');
     return dispatchDurableDriveJob(workOrderRef, read, read, uploadBearer, bridgeCall, sessionGuard);
   }
 
-  async function dispatchDurableDriveJob(workOrderRef, openDurable, readDurable, uploadBearer, bridgeCall, sessionGuard) {
+  async function dispatchDurableDriveJob(workOrderRef, openDurable, readDurable, uploadBearer, bridgeCall, sessionGuard, assertSessionNow) {
     const transport = global.MediaRelayTransport;
     if (!transport || typeof transport.canonicalJson !== 'function' || typeof bridgeCall !== 'function') {
       throw transferPackageError('TRANSFER_DRIVE_CONNECTOR_UNAVAILABLE');
@@ -1193,7 +1218,7 @@
     dispatchingDriveRefs.add(workOrderRef);
     try {
       if (sessionGuard) await sessionGuard();
-      const durable = await openDurable();
+      const durable = (await openDurable()).body;
       const wire = transport.canonicalJson(durable);
       const pending = { status: 'KEEP_PENDING', jobId: durable.jobId };
       let statusReply;
@@ -1208,7 +1233,7 @@
         return pending;
       }
       if (sessionGuard) await sessionGuard();
-      const plan = decideDriveRetry(await readDurable(), statusReply);
+      const plan = decideDriveRetry((await readDurable()).body, statusReply);
       if (plan.decision === 'RELAY_REPORTED_ACCEPTED') {
         return { status: 'RELAY_REPORTED_ACCEPTED', jobId: durable.jobId };
       }
@@ -1217,11 +1242,14 @@
       // Re-read after the status await. A pairing change, issued-order change,
       // outbox mutation or replacement must stop before any put.
       const current = await readDurable();
-      if (transport.canonicalJson(current) !== wire || transport.canonicalJson(plan.body) !== wire) {
+      if (transport.canonicalJson(current.body) !== wire || transport.canonicalJson(plan.body) !== wire) {
         throw transferPackageError('TRANSFER_DRIVE_CONNECTOR_CHANGED');
       }
       if (sessionGuard) await sessionGuard();
       const transientBody = Object.assign({ bearer: uploadBearer }, JSON.parse(wire));
+      // Nothing may be awaited between these checks and the upload call.
+      if (assertSessionNow) assertSessionNow();
+      assertIssuedContentCurrent(workOrderRef, current.snapshot);
       let sent;
       try {
         sent = await bridgeCall('putSyntheticJob', transientBody);

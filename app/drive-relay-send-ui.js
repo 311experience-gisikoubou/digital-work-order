@@ -16,6 +16,7 @@
   let activeDeploymentUrl = null;
   let suspendedDeploymentUrl = null;
   let unsentRenderSequence = 0;
+  let pageExits = 0;
 
   function isExactController(controller) {
     return controller !== null && typeof controller === 'object' &&
@@ -100,6 +101,7 @@
   }
 
   function clearControllerAndRender() {
+    pageExits += 1;
     if (pendingActivation) pendingActivation.cancelled = true;
     const finalIssue = activeFinalIssue;
     if (activeDeploymentUrl !== null) suspendedDeploymentUrl = activeDeploymentUrl;
@@ -114,7 +116,12 @@
   // Only a page that was already sending resumes. A newly loaded page has no
   // suspended URL and stays off until it is explicitly activated.
   async function resumeSuspendedActivation() {
-    while (suspendedDeploymentUrl !== null && pendingActivation) await pendingActivation.settled;
+    const exits = pageExits;
+    while (suspendedDeploymentUrl !== null && pendingActivation) {
+      await pendingActivation.settled;
+      // Left again while waiting: only the next return may resume.
+      if (exits !== pageExits) return;
+    }
     if (suspendedDeploymentUrl === null || activeController) return;
     try {
       await activateDeployment(suspendedDeploymentUrl);
