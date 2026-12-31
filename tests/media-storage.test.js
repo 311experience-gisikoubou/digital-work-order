@@ -991,3 +991,25 @@ test('Unsent signed inventory returns exact ciphertext, honours the open order b
   for(let i=100;i<140;i++)db.records.set(prefix+refAt(i),{key:prefix+refAt(i)});
   assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:32,remainingCount:8});
 });
+
+test('audit 3: an accepted note hides an order only when it names the stored ciphertext job',async()=>{
+  const f=await outboxTrialFixture(), db=makeOutboxTrialDb();
+  const env={indexedDB:db.indexedDB,IDBKeyRange:{bound:(lower,upper)=>({lower,upper})},
+    crypto:webcrypto,MediaRelayTransport:f.R,MediaTransferCrypto:f.C};
+  const pairing={sender:{clinicDeviceId:f.sender.clinicDeviceId,signingKeyId:f.sender.signingKeyId,publicJwk:f.sender.publicJwk},
+    recipient:{recipientKeyId:f.recipient.recipientKeyId,publicJwk:f.recipient.publicJwk}};
+  const out=S.createDriveOutboxTrial(env), note='dwo-drive-relay-accepted-v1:'+WORK_ORDER_REF;
+  const proof=await out.claimSignedRecovery(WORK_ORDER_REF,f.binding,f.sender,f.recipient,f.body);
+  const listed={entries:[{workOrderRef:WORK_ORDER_REF,jobId:proof.jobId}],unverifiedCount:0,remainingCount:0};
+  for(const bad of [{jobId:'job_'+'0'.repeat(64)},{jobId:undefined},{version:'other'}]){
+    db.records.set(note,{key:note,version:'dwo-drive-relay-accepted-v1',jobId:proof.jobId,...bad});
+    assert.deepEqual(await out.listUnsentSigned(pairing),listed);
+  }
+  db.records.delete(note);
+  await out.markRelayAccepted(WORK_ORDER_REF,proof.jobId);
+  assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:0,remainingCount:0});
+  // A damaged ciphertext can no longer be matched, so it is reported and not hidden.
+  const key='dwo-drive-outbox-trial-v1:'+WORK_ORDER_REF;
+  db.records.set(key,{...db.records.get(key),wire:'{'});
+  assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:1,remainingCount:0});
+});

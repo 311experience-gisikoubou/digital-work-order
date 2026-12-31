@@ -2141,6 +2141,151 @@ test('another device pairing cannot list or send a closed-tab order', async () =
   assert.deepEqual(other.relay.calls, []);
 });
 
+// Runs one send while `disturb` fires `delay` microtasks into the provider's
+// last read before the upload, and reports what was true when the upload began.
+async function sendWhileDisturbed(disturb, delay, prepare) {
+  const database = makeSettingsDatabase(), pairing = await makeSendFlowPairing();
+  let reads = 0, fireAt = 0, disturbed = false;
+  const session = await pairing.provider();
+  let page = null;
+  const uploads = [];
+  const watched = Object.freeze({ ...session, bridgeCall: (action, payload) => {
+    if (action === 'putSyntheticJob') uploads.push({ afterDisturbance: disturbed });
+    return session.bridgeCall(action, payload);
+  } });
+  const provider = async () => {
+    reads += 1;
+    if (reads === fireAt) {
+      const step = left => { if (left === 0) { disturbed = true; disturb(page); } else queueMicrotask(() => step(left - 1)); };
+      step(delay);
+    }
+    return watched;
+  };
+  // An undisturbed twin counts the reads, so this follows the code and not a number.
+  const count = async () => {
+    const twin = await prepare(makeSettingsDatabase(), provider);
+    reads = 0;
+    await twin.page.dwoFinalIssue.dispatchIssuedDriveSessionTrial(twin.ref);
+    return reads;
+  };
+  const total = await count();
+  uploads.length = 0;
+  const target = await prepare(database, provider);
+  page = target.page;
+  reads = 0;
+  fireAt = total;
+  let error = null;
+  try { await page.dwoFinalIssue.dispatchIssuedDriveSessionTrial(target.ref); } catch (reason) { error = reason; }
+  return { uploads, error, disturbed };
+}
+const freshlyIssuedPage = async (database, provider) => {
+  const page = openSendPage(database, provider);
+  await page.run();
+  return { page, ref: page.workOrderRef };
+};
+const closedTabPage = async (database, provider) => {
+  const closed = openSendPage(database, provider);
+  await closed.run();
+  const session = await provider();
+  await closed.dwoFinalIssue.prepareIssuedDriveOutboxTrial(closed.workOrderRef, session.senderIdentity,
+    session.recipientPublicInfo, 'create-signed-recovery');
+  return { page: openSendPage(database, provider), ref: closed.workOrderRef };
+};
+const reloadedPage = async (database, provider) => {
+  const closed = openSendPage(database, provider);
+  await closed.run();
+  return { page: openSendPage(database, provider,
+    { sessionStorage: closed.sessionStorage, initialOrders: closed.state.orders }), ref: closed.workOrderRef };
+};
+
+test('audit 1: an order edited just before the upload is never sent with its old content', async () => {
+  const edit = page => { page.state.orders[0].remarks = 'synthetic edit before upload'; };
+  for (const prepare of [freshlyIssuedPage, reloadedPage]) {
+    const result = await sendWhileDisturbed(edit, 0, prepare);
+    assert.equal(result.disturbed, true);
+    assert.deepEqual(result.uploads, []);
+    assert.equal(result.error && result.error.code, 'TRANSFER_PACKAGE_NOT_ISSUED');
+    for (let delay = 1; delay <= 12; delay += 1) {
+      const later = await sendWhileDisturbed(edit, delay, prepare);
+      assert.ok(later.uploads.every(upload => !upload.afterDisturbance), 'no gap after ' + delay + ' microtasks');
+    }
+  }
+});
+
+test('audit 2: leaving the page just before the upload stops it', async () => {
+  const leave = page => page.firePagehide();
+  for (const prepare of [freshlyIssuedPage, reloadedPage, closedTabPage]) {
+    const result = await sendWhileDisturbed(leave, 0, prepare);
+    assert.equal(result.disturbed, true);
+    assert.deepEqual(result.uploads, []);
+    assert.equal(result.error && result.error.code, 'TRANSFER_DRIVE_SESSION_CHANGED');
+    for (let delay = 1; delay <= 12; delay += 1) {
+      const later = await sendWhileDisturbed(leave, delay, prepare);
+      assert.ok(later.uploads.every(upload => !upload.afterDisturbance), 'no gap after ' + delay + ' microtasks');
+    }
+  }
+});
+
+test('audit 2: a session read that outlives its provider is refused', async () => {
+  const database = makeSettingsDatabase(), { provider } = await makeSendFlowPairing();
+  const h = openSendPage(database, provider);
+  const session = await provider();
+  let reads = 0;
+  // The page is left while the closing read of the unsent list is still waiting.
+  h.dwoFinalIssue.setIssuedDriveSessionProviderTrial(async () => {
+    reads += 1;
+    if (reads === 2) h.firePagehide();
+    return session;
+  });
+  await assert.rejects(() => h.dwoFinalIssue.listIssuedDriveSessionUnsentTrial(), { code: 'TRANSFER_DRIVE_SESSION_CHANGED' });
+  assert.equal(reads, 2);
+});
+
+test('audit 1: the explicit connector also refuses an order edited just before the upload', async () => {
+  const database = makeSettingsDatabase(), { relay, provider } = await makeSendFlowPairing();
+  const h = openSendPage(database, provider);
+  await h.run();
+  const s = await provider();
+  await h.dwoFinalIssue.prepareIssuedDriveOutboxTrial(h.workOrderRef, s.senderIdentity, s.recipientPublicInfo, 'create');
+  let guards = 0;
+  await assert.rejects(() => h.dwoFinalIssue.dispatchIssuedDriveOutboxTrial(h.workOrderRef, s.senderIdentity,
+    s.recipientPublicInfo, s.uploadBearer, s.bridgeCall, async () => {
+      guards += 1;
+      if (guards === 3) h.state.orders[0].remarks = 'synthetic edit before upload';
+    }), { code: 'TRANSFER_PACKAGE_NOT_ISSUED' });
+  assert.equal(guards, 3);
+  assert.deepEqual(relay.calls, ['getSyntheticJobStatus']);
+});
+
+// One order whose sending was never confirmed, seen from a newly opened tab.
+async function openWithOneUnsentOrder() {
+  const database = makeSettingsDatabase(), { relay, provider } = await makeSendFlowPairing();
+  const closed = openSendPage(database, provider);
+  await closed.run();
+  relay.failStatus = true;
+  await closed.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef);
+  relay.failStatus = false;
+  const reopened = openSendPage(database, provider);
+  return { database, ref: closed.workOrderRef,
+    list: async () => JSON.parse(JSON.stringify(await reopened.dwoFinalIssue.listIssuedDriveSessionUnsentTrial())) };
+}
+
+test('audit 3: an acceptance note for another job never hides an unsent order', async () => {
+  const { database, ref, list } = await openWithOneUnsentOrder();
+  const key = 'dwo-drive-relay-accepted-v1:' + ref;
+  database.records.set(key, { key, version: 'dwo-drive-relay-accepted-v1', jobId: 'job_' + '0'.repeat(64) });
+  assert.deepEqual(await list(), { workOrderRefs: [ref], unverifiedCount: 0, remainingCount: 0 });
+});
+
+test('audit 4: unreadable records never use up the places of sendable orders', async () => {
+  const { database, ref, list } = await openWithOneUnsentOrder();
+  for (let i = 0; i < 32; i += 1) {
+    const key = 'dwo-drive-outbox-trial-v1:dwo:00000000-0000-4000-8000-' + String(i).padStart(12, '0');
+    database.records.set(key, { key });
+  }
+  assert.deepEqual(await list(), { workOrderRefs: [ref], unverifiedCount: 32, remainingCount: 0 });
+});
+
 test('local issue feedback distinguishes local issuance from lab transfer in every committed outcome', async () => {
   for (const options of [{}, {sessionStorage:createThrowingSessionStorage()},
     {circularVisualSnapshot:true}, {openFail:true},

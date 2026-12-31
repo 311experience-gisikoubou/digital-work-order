@@ -249,6 +249,32 @@ test('returning to the same page after a PDF proves the pairing again and restor
   assert.match(toasts.at(-1).message, /再開できませんでした/);
 });
 
+test('audit 5: a waiting resume is void once the page is left again', async () => {
+  const { sandbox, listeners } = load();
+  const waiting = [];
+  let hold = false;
+  sandbox.DwoFinalIssue = { setIssuedDriveSessionProviderTrial() {} };
+  sandbox.DriveRelaySessionStore = Object.freeze({
+    activateDeployment() {
+      const controller = Object.freeze({ dispatch() {} });
+      return hold ? new Promise(resolve => waiting.push(() => resolve(controller))) : Promise.resolve(controller);
+    }
+  });
+  const button = () => sandbox.DriveRelaySendUi.createButton(ref);
+  const releaseAll = async () => {
+    await settle();
+    while (waiting.length) { waiting.shift()(); await settle(); }
+  };
+  await sandbox.DriveRelaySendUi.activateDeployment('https://script.google.com/macros/s/example/exec');
+  hold = true;
+  for (const type of ['pagehide', 'pageshow', 'pagehide', 'pageshow', 'pagehide']) listeners.get(type)();
+  await releaseAll();
+  assert.equal(button(), null, 'the last action was leaving the page');
+  for (const type of ['pageshow', 'pagehide', 'pageshow']) listeners.get(type)();
+  await releaseAll();
+  assert.ok(button(), 'the last action was returning to the page');
+});
+
 test('unsent orders from a closed tab are listed without patient data and leave the list once accepted', async () => {
   const { sandbox, listeners, section, buttons, text } = loadWithDom();
   let refs = [ref];
