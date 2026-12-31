@@ -640,7 +640,7 @@
       return { sender:{clinicDeviceId:s.clinicDeviceId, signingKeyId:s.signingKeyId, publicJwk:pub(s.publicJwk)},
         recipient:{recipientKeyId:r.recipientKeyId, publicJwk:pub(r.publicJwk)} };
     }
-    async function verifySignedRecord(record, key, ref, pairing) {
+    async function openSignedRecord(record, key, ref, pairing) {
       const invalid = () => makeError('DRIVE_OUTBOX_SIGNED_RECOVERY_INVALID');
       if (!record || typeof record !== 'object' || Array.isArray(record) ||
           Object.keys(record).sort().join('|') !== 'bindingSha256|key|planSha256|signature|version|wire|wireSha256' ||
@@ -655,9 +655,16 @@
           pairing,record.signature,{crypto:scope.crypto})) throw invalid();
         const body = await transport.verifyDriveRelayBody(JSON.parse(record.wire),ref,pairing.recipient.recipientKeyId,{crypto:scope.crypto});
         if (body.planSha256 !== record.planSha256 || transport.canonicalJson(body) !== record.wire) throw invalid();
-        return { status:'RECOVERY_PENDING_ONLY',jobId:body.jobId,wireSha256:record.wireSha256 };
+        return body;
       } catch (_) { throw invalid(); }
     }
+    async function verifySignedRecord(record, key, ref, pairing) {
+      const body = await openSignedRecord(record, key, ref, pairing);
+      return { status:'RECOVERY_PENDING_ONLY',jobId:body.jobId,wireSha256:record.wireSha256 };
+    }
+    // Written only after the relay itself reported the exact job. It hides the
+    // ref from the unsent list; it is not a lab receipt and deletes nothing.
+    const acceptedVersion = 'dwo-drive-relay-accepted-v1', acceptedPrefix = acceptedVersion + ':';
 
     return {
 
@@ -687,7 +694,54 @@
         if (record === undefined) throw makeError('DRIVE_OUTBOX_MISSING');
         return verifySignedRecord(record,key,ref,pairing);
       },
-      // Bounded synthetic discovery: no sessionStorage, plaintext, mutation or send.
+      // Exact durable ciphertext for the one current pairing. bindingSha256 is the
+      // binding of the order still open in this document, or null when that
+      // document is gone and only this device's own signature can vouch for it.
+      async resumeSignedRecovery(ref,trustedPairing,bindingSha256) {
+        const pairing = capturePairing(trustedPairing);
+        const key = checkBinding(ref,bindingSha256 === null ? '0'.repeat(64) : bindingSha256,
+          pairing.recipient.recipientKeyId);
+        const record = await store.readDriveOutbox(key);
+        if (record === undefined) throw makeError('DRIVE_OUTBOX_MISSING');
+        const body = await openSignedRecord(record,key,ref,pairing);
+        if (bindingSha256 !== null && record.bindingSha256 !== bindingSha256) {
+          throw makeError('DRIVE_OUTBOX_BINDING_CONFLICT');
+        }
+        return body;
+      },
+      async markRelayAccepted(ref,jobId) {
+        if (!isValidWorkOrderRef(ref) || !/^job_[0-9a-f]{64}$/.test(jobId || '')) {
+          throw makeError('DRIVE_OUTBOX_BINDING_INVALID');
+        }
+        const result = await store.claimDriveOutbox({key:acceptedPrefix + ref,version:acceptedVersion,jobId});
+        if (result.record.version !== acceptedVersion || result.record.jobId !== jobId) {
+          throw makeError('DRIVE_OUTBOX_CORRUPT');
+        }
+      },
+      // Unsent inventory for the send screen: opaque refs only. Accepted refs are
+      // skipped by key, so already sent orders never use up the bounded read.
+      async listUnsentSigned(trustedPairing) {
+        const pairing = capturePairing(trustedPairing);
+        recoveryCrypto();
+        const maxKeys = 5000, maxEntries = 32;
+        const [keys, acceptedKeys] = await Promise.all([
+          store.listDriveOutboxKeys(prefix, maxKeys + 1),
+          store.listDriveOutboxKeys(acceptedPrefix, maxKeys + 1)
+        ]);
+        if (keys.length > maxKeys || acceptedKeys.length > maxKeys) throw makeError('DRIVE_OUTBOX_LIST_LIMIT');
+        const accepted = new Set(acceptedKeys.map(key => key.slice(acceptedPrefix.length)));
+        const unsent = keys.map(key => key.slice(prefix.length)).filter(ref => !accepted.has(ref));
+        const entries = [];
+        let unverifiedCount = 0;
+        for (const ref of unsent.slice(0, maxEntries)) {
+          try {
+            const verified = await verifySignedRecord(await store.readDriveOutbox(prefix + ref), prefix + ref, ref, pairing);
+            entries.push({workOrderRef:ref,jobId:verified.jobId});
+          } catch (_) { unverifiedCount++; }
+        }
+        return {entries,unverifiedCount,remainingCount:Math.max(0, unsent.length - maxEntries)};
+      },
+      // Bounded synthetic discovery: no page-session storage, plaintext, mutation or send.
       // Never truncate silently or present an unverified entry as recoverable.
       async listSignedRecovery(trustedPairing) {
         const pairing = capturePairing(trustedPairing);

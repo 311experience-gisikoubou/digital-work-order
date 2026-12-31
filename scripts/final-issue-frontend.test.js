@@ -1931,7 +1931,8 @@ test('issued Drive connector keeps ambiguous replies pending and revalidates pai
     if(action==='putSyntheticJob')puts++;
     return new Promise(resolve=>{releaseStatus=resolve;});
   });
-  for(let i=0;i<20&&!releaseStatus;i++)await new Promise(resolve=>setImmediate(resolve));
+  // Real WebCrypto runs before the status call, so wait by time and not by turns.
+  for(let i=0;i<200&&!releaseStatus;i++)await new Promise(resolve=>setTimeout(resolve,10));
   assert.equal(typeof releaseStatus,'function');
   await assert.rejects(()=>api.dispatchIssuedDriveOutboxTrial(h.workOrderRef,sender,recipient,bearer,async()=>{}),
     {code:'TRANSFER_DRIVE_CONNECTOR_IN_PROGRESS'});
@@ -1955,11 +1956,14 @@ test('normal-page Drive session admission is memory-only and stops provider repl
   h.mediaManager.prepareTransferPackage=(order,options)=>RealMediaTransferPackage.buildPackage(order.workOrderRef,order,[],{...opts,...options});
   let saved;
   h.context.ReferenceMediaStorage={createDriveOutboxTrial:()=>({
-    async claim(ref,binding,rid,body){saved={ref,binding,rid,body};return body;},
-    async resume(ref,binding,rid){if(!saved)throw Object.assign(Error('missing'),{code:'DRIVE_OUTBOX_MISSING'});
-      if(ref!==saved.ref||binding!==saved.binding||rid!==saved.rid)throw Object.assign(Error('conflict'),{code:'DRIVE_OUTBOX_BINDING_CONFLICT'});return saved.body;}
+    async claimSignedRecovery(ref,binding,s,r,body){saved={ref,binding,rid:r.recipientKeyId,body};return {jobId:body.jobId};},
+    async resumeSignedRecovery(ref,pairing,binding){if(!saved)throw Object.assign(Error('missing'),{code:'DRIVE_OUTBOX_MISSING'});
+      if(ref!==saved.ref||binding!==saved.binding||pairing.recipient.recipientKeyId!==saved.rid)throw Object.assign(Error('conflict'),{code:'DRIVE_OUTBOX_BINDING_CONFLICT'});return saved.body;},
+    async markRelayAccepted(){}
   })};
-  const api=h.dwoFinalIssue, body=await api.prepareIssuedDriveOutboxTrial(h.workOrderRef,sender,recipient,'create');
+  const api=h.dwoFinalIssue;
+  await api.prepareIssuedDriveOutboxTrial(h.workOrderRef,sender,recipient,'create-signed-recovery');
+  const body=saved.body;
   const bearer='D'.repeat(43); let puts=0;
   const bridge=async action=>{
     if(action==='getSyntheticJobStatus')return {jobId:body.jobId,status:'not-started'};
@@ -1988,6 +1992,153 @@ test('normal-page Drive session admission is memory-only and stops provider repl
   api.setIssuedDriveSessionProviderTrial(provider);
   h.firePagehide();
   await assert.rejects(()=>api.dispatchIssuedDriveSessionTrial(h.workOrderRef),{code:'TRANSFER_DRIVE_SESSION_UNAVAILABLE'});
+});
+
+// The real outbox over an in-memory settings store, so a second harness on the
+// same database stands in for the clinic reopening the app after closing the tab.
+function makeSettingsDatabase() {
+  const records = new Map();
+  const transaction = (_names, _mode, options) => {
+    const tx = { durability: (options && options.durability) || 'default', abort() {} };
+    let open = 0;
+    const request = run => {
+      const req = {};
+      open += 1;
+      setImmediate(() => {
+        req.result = run();
+        if (req.onsuccess) req.onsuccess({ target: req });
+        open -= 1;
+        if (open === 0) setImmediate(() => { if (tx.oncomplete) tx.oncomplete(); });
+      });
+      return req;
+    };
+    tx.objectStore = () => ({
+      get: key => request(() => structuredClone(records.get(key))),
+      add: record => request(() => { records.set(record.key, structuredClone(record)); }),
+      getAllKeys: (range, count) => request(() => [...records.keys()]
+        .filter(key => key >= range.lower && key <= range.upper).sort().slice(0, count))
+    });
+    return tx;
+  };
+  return { records, indexedDB: { open() {
+    const req = { result: { transaction, close() {} } };
+    setImmediate(() => req.onsuccess && req.onsuccess({ target: req }));
+    return req;
+  } } };
+}
+
+async function makeSendFlowPairing() {
+  const opts = { crypto: nodeCrypto.webcrypto };
+  const sender = await RealMediaTransferCrypto.generateSenderIdentity(opts);
+  const recipient = await RealMediaTransferCrypto.generateRecipientIdentity('synthetic-send-flow', opts);
+  const relay = { jobs: new Map(), calls: [], loseNextPutReply: false, failStatus: false };
+  const bridgeCall = async (action, payload) => {
+    relay.calls.push(action);
+    if (action === 'getSyntheticJobStatus') {
+      if (relay.failStatus) throw Error('synthetic offline');
+      return { jobId: payload.jobId, status: relay.jobs.has(payload.jobId) ? 'ready' : 'not-started' };
+    }
+    assert.equal(action, 'putSyntheticJob');
+    assert.equal(relay.jobs.has(payload.jobId), false, 'one job must never be uploaded twice');
+    relay.jobs.set(payload.jobId, structuredClone(payload));
+    if (relay.loseNextPutReply) { relay.loseNextPutReply = false; throw Error('synthetic lost reply'); }
+    return { jobId: payload.jobId, status: 'ready' };
+  };
+  const session = Object.freeze({ senderIdentity: sender,
+    recipientPublicInfo: { recipientKeyId: recipient.recipientKeyId, publicJwk: recipient.publicJwk },
+    uploadBearer: 'E'.repeat(43), bridgeCall });
+  return { relay, provider: async () => session };
+}
+
+function openSendPage(database, provider, options) {
+  const opts = { crypto: nodeCrypto.webcrypto };
+  const h = makeHarness({ mediaTransferCrypto: RealMediaTransferCrypto, ...options });
+  Object.assign(h.context, {
+    indexedDB: database.indexedDB,
+    IDBKeyRange: { bound: (lower, upper) => ({ lower, upper }) },
+    MediaRelayTransport: require('../media-relay.js'),
+    MediaReceiverBootstrap: require('../media-receiver-bootstrap.js'),
+    ReferenceMediaStorage: require('../media-storage.js'),
+    createIssuePdfBlob: async () => new Blob(['%PDF-1.7\nsynthetic'], { type: 'application/pdf' })
+  });
+  h.mediaManager.prepareTransferPackage = (order, pkgOptions) =>
+    RealMediaTransferPackage.buildPackage(order.workOrderRef, order, [], { ...opts, ...pkgOptions });
+  h.dwoFinalIssue.setIssuedDriveSessionProviderTrial(provider);
+  return h;
+}
+
+test('one press after issuing creates the ciphertext and delivers exactly one job', async () => {
+  const database = makeSettingsDatabase(), { relay, provider } = await makeSendFlowPairing();
+  const h = openSendPage(database, provider);
+  await h.run();
+  assert.equal(database.records.size, 0, 'issuing alone must not prepare a transfer');
+  const first = await h.dwoFinalIssue.dispatchIssuedDriveSessionTrial(h.workOrderRef);
+  assert.equal(first.status, 'RELAY_REPORTED_ACCEPTED');
+  assert.deepEqual(relay.calls, ['getSyntheticJobStatus', 'putSyntheticJob']);
+  assert.equal(relay.jobs.size, 1);
+  const again = await h.dwoFinalIssue.dispatchIssuedDriveSessionTrial(h.workOrderRef);
+  assert.deepEqual({ ...again }, { ...first });
+  assert.equal(relay.jobs.size, 1);
+  h.state.orders[0].remarks = 'synthetic edit after sending';
+  await assert.rejects(() => h.dwoFinalIssue.dispatchIssuedDriveSessionTrial(h.workOrderRef),
+    { code: 'TRANSFER_PACKAGE_NOT_ISSUED' });
+});
+
+test('an unissued order never creates a ciphertext or reaches the relay', async () => {
+  const database = makeSettingsDatabase(), { relay, provider } = await makeSendFlowPairing();
+  const h = openSendPage(database, provider);
+  await assert.rejects(() => h.dwoFinalIssue.dispatchIssuedDriveSessionTrial(h.workOrderRef),
+    { code: 'TRANSFER_PACKAGE_NOT_ISSUED' });
+  await assert.rejects(() => h.dwoFinalIssue.dispatchIssuedDriveSessionTrial('dwo:not-a-ref'),
+    { code: 'TRANSFER_PACKAGE_INVALID_REF' });
+  assert.equal(database.records.size, 0);
+  assert.deepEqual(relay.calls, []);
+});
+
+test('an unsent order is listed after its tab is closed and the same ciphertext is sent once', async () => {
+  const database = makeSettingsDatabase(), { relay, provider } = await makeSendFlowPairing();
+  const closed = openSendPage(database, provider);
+  await closed.run();
+  relay.failStatus = true;
+  const pending = await closed.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef);
+  assert.equal(pending.status, 'KEEP_PENDING');
+  assert.deepEqual((await closed.dwoFinalIssue.listIssuedDriveSessionUnsentTrial()).workOrderRefs.length, 0,
+    'an order still open here keeps its own button');
+  relay.failStatus = false;
+
+  // A new tab: empty page session, no orders, same device database.
+  const reopened = openSendPage(database, provider);
+  const list = async () => JSON.parse(JSON.stringify(await reopened.dwoFinalIssue.listIssuedDriveSessionUnsentTrial()));
+  assert.equal(reopened.state.orders.length, 0);
+  assert.deepEqual(await list(),
+    { workOrderRefs: [closed.workOrderRef], unverifiedCount: 0, remainingCount: 0 });
+  relay.loseNextPutReply = true;
+  const lost = await reopened.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef);
+  assert.equal(lost.status, 'KEEP_PENDING');
+  assert.equal((await list()).workOrderRefs.length, 1);
+  const sent = await reopened.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef);
+  assert.equal(sent.status, 'RELAY_REPORTED_ACCEPTED');
+  assert.equal(sent.jobId, pending.jobId, 'reopening must not make another job');
+  assert.equal(relay.jobs.size, 1);
+  assert.equal(relay.calls.filter(action => action === 'putSyntheticJob').length, 1);
+  assert.deepEqual((await list()).workOrderRefs, []);
+  assert.ok([...database.records.keys()].some(key => key.startsWith('dwo-drive-outbox-trial-v1:')),
+    'the ciphertext stays until the lab receipt exists');
+});
+
+test('another device pairing cannot list or send a closed-tab order', async () => {
+  const database = makeSettingsDatabase(), owner = await makeSendFlowPairing(), other = await makeSendFlowPairing();
+  const closed = openSendPage(database, owner.provider);
+  await closed.run();
+  owner.relay.failStatus = true;
+  await closed.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef);
+  const reopened = openSendPage(database, other.provider);
+  const list = await reopened.dwoFinalIssue.listIssuedDriveSessionUnsentTrial();
+  assert.equal(list.workOrderRefs.length, 0);
+  assert.equal(list.unverifiedCount, 1);
+  await assert.rejects(() => reopened.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef),
+    { code: 'DRIVE_OUTBOX_SIGNED_RECOVERY_INVALID' });
+  assert.deepEqual(other.relay.calls, []);
 });
 
 test('local issue feedback distinguishes local issuance from lab transfer in every committed outcome', async () => {

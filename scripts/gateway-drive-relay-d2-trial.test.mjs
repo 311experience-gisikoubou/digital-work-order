@@ -2206,7 +2206,48 @@ test('normal credential store rejects recipient/result mismatch and durable iden
   await assert.rejects(()=>store.resumePairingCredential(async()=>({}),{now:()=>2300}),{code:'DRIVE_SESSION_CREDENTIAL_INVALID'});
   assert.equal(typeof store.clear,'undefined','credential deletion requires a separate authority');
   assert.match(await fs.readFile(new URL('../index.html',import.meta.url),'utf8'),
-    /media-transfer-crypto\.js"><\/script>\s*<script src="app\/drive-relay-session-store\.js"><\/script>\s*<script src="media-receiver-bootstrap\.js/);
+    /media-transfer-crypto\.js"><\/script>\s*<script src="app\/drive-relay-bridge\.js"><\/script>\s*<script src="app\/drive-relay-session-store\.js"><\/script>\s*<script src="media-receiver-bootstrap\.js/);
+});
+
+test('an expired unfinished pairing takes a fresh offer but keeps the identity the relay may already know', async () => {
+  const source=await fs.readFile(new URL('../app/drive-relay-session-store.js',import.meta.url),'utf8');
+  const opts={crypto:webcrypto};
+  const recipient=await C.generateRecipientIdentity('synthetic-expired-pairing',opts);
+  const recipientPublicInfo={recipientKeyId:recipient.recipientKeyId,publicJwk:recipient.publicJwk};
+  const offerAt=(createdAt,pairingId)=>C.createPairingOffer(recipientPublicInfo,{...opts,now:()=>createdAt,expiresInMs:10000,pairingId});
+  const identity=()=>C.generateSenderIdentity(opts);
+  const open=()=>{
+    const db=makeFakeIndexedDB();
+    const sandbox={indexedDB:db,crypto:webcrypto,MediaTransferCrypto:C,TextEncoder,Uint8Array,Array,Object,Error,Promise,Date,globalThis:null};
+    sandbox.globalThis=sandbox;vm.runInNewContext(source,sandbox);
+    return {db,store:sandbox.DriveRelaySessionStore};
+  };
+  const firstOffer=await offerAt(1000,'pr_first'),freshOffer=await offerAt(20000,'pr_fresh'),staleOffer=await offerAt(3000,'pr_stale');
+
+  // The relay really registers the device both times; only the first reply is lost.
+  const e=await fakeGateway(),channel='A'.repeat(24);
+  e.props.set('D2_RECIPIENT_PUBLIC_JSON',JSON.stringify(recipientPublicInfo));
+  const bridge=async(action,body)=>JSON.parse(JSON.stringify(e.g.d2Bridge(channel,action,JSON.parse(JSON.stringify(body)))));
+  const lost=async(action,body)=>{const value=await bridge(action,body);if(action==='pair')throw Error('synthetic lost reply');return value;};
+  const {db,store}=open(),sender=await identity(),input={senderIdentity:sender,uploadBearer:'W'.repeat(43)};
+  await assert.rejects(()=>store.beginPairingCredential({...input,pairingOffer:firstOffer},lost,{now:()=>2000}),/synthetic lost reply/);
+  const retry={senderIdentity:await identity(),uploadBearer:'X'.repeat(43),pairingOffer:freshOffer};
+  await assert.rejects(()=>store.beginPairingCredential(retry,bridge,{now:()=>11000}),{code:'DRIVE_SESSION_CREDENTIAL_CONFLICT'},
+    'an offer that is still valid is never replaced');
+  await assert.rejects(()=>store.resumePairingCredential(bridge,{now:()=>21000}),{code:'DRIVE_SESSION_PAIRING_INVALID'});
+  await assert.rejects(()=>store.beginPairingCredential({...retry,pairingOffer:staleOffer},bridge,{now:()=>21000}),
+    {code:'DRIVE_SESSION_CREDENTIAL_CONFLICT'},'an expired offer cannot replace an expired offer');
+  assert.equal(db.peek('current').pairingOffer.pairingId,'pr_first');
+  assert.equal((await store.beginPairingCredential(retry,bridge,{now:()=>21000})).status,'paired');
+  const paired=db.peek('current');
+  assert.equal(paired.pairingOffer.pairingId,'pr_fresh');
+  assert.equal(paired.signingKeyId,sender.signingKeyId);
+  assert.equal(paired.uploadBearer,input.uploadBearer);
+
+  // A finished pairing is never replaced, however old its offer is.
+  const later={...retry,pairingOffer:await offerAt(90000,'pr_later')};
+  await assert.rejects(()=>store.beginPairingCredential(later,bridge,{now:()=>91000}),{code:'DRIVE_SESSION_CREDENTIAL_CONFLICT'});
+  assert.deepEqual(db.peek('current'),paired);
 });
 
 test('normal bridge is inert until called and pins the exact sandbox origin and source', async () => {

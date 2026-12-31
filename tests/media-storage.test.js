@@ -956,3 +956,38 @@ test('Pending discovery trial enumerates only bounded verified signed entries wi
   await assert.rejects(()=>S.createDriveOutboxTrial({...env,IDBKeyRange:undefined}).listSignedRecovery(pairing),
     {code:'DRIVE_OUTBOX_LIST_UNAVAILABLE'});
 });
+
+test('Unsent signed inventory returns exact ciphertext, honours the open order binding and drops accepted refs',async()=>{
+  const f=await outboxTrialFixture(), db=makeOutboxTrialDb();
+  const env={indexedDB:db.indexedDB,IDBKeyRange:{bound:(lower,upper)=>({lower,upper})},
+    crypto:webcrypto,MediaRelayTransport:f.R,MediaTransferCrypto:f.C};
+  const pairing={sender:{clinicDeviceId:f.sender.clinicDeviceId,signingKeyId:f.sender.signingKeyId,publicJwk:f.sender.publicJwk},
+    recipient:{recipientKeyId:f.recipient.recipientKeyId,publicJwk:f.recipient.publicJwk}};
+  const out=S.createDriveOutboxTrial(env), prefix='dwo-drive-outbox-trial-v1:';
+  await assert.rejects(()=>out.resumeSignedRecovery(WORK_ORDER_REF,pairing,null),{code:'DRIVE_OUTBOX_MISSING'});
+  const proof=await out.claimSignedRecovery(WORK_ORDER_REF,f.binding,f.sender,f.recipient,f.body);
+  const record=structuredClone(db.records.get(prefix+WORK_ORDER_REF));
+  assert.deepEqual(await out.resumeSignedRecovery(WORK_ORDER_REF,pairing,null),f.body);
+  assert.deepEqual(await out.resumeSignedRecovery(WORK_ORDER_REF,pairing,f.binding),f.body);
+  await assert.rejects(()=>out.resumeSignedRecovery(WORK_ORDER_REF,pairing,'c'.repeat(64)),{code:'DRIVE_OUTBOX_BINDING_CONFLICT'});
+  await assert.rejects(()=>out.resumeSignedRecovery(WORK_ORDER_REF,pairing,undefined),{code:'DRIVE_OUTBOX_BINDING_INVALID'});
+  const alternate=await f.C.generateSenderIdentity({crypto:webcrypto});
+  await assert.rejects(()=>out.resumeSignedRecovery(WORK_ORDER_REF,{...pairing,sender:alternate},null),{code:'DRIVE_OUTBOX_SIGNED_RECOVERY_INVALID'});
+
+  const listed={entries:[{workOrderRef:WORK_ORDER_REF,jobId:proof.jobId}],unverifiedCount:0,remainingCount:0};
+  assert.deepEqual(await out.listUnsentSigned(pairing),listed);
+  // More sent orders than one read may verify must not hide the unsent one.
+  const refAt=i=>'dwo:00000000-0000-4000-8000-'+String(i).padStart(12,'0');
+  for(let i=0;i<40;i++){
+    db.records.set(prefix+refAt(i),{key:prefix+refAt(i)});
+    await out.markRelayAccepted(refAt(i),'job_'+'a'.repeat(64));
+  }
+  assert.deepEqual(await out.listUnsentSigned(pairing),listed);
+  await out.markRelayAccepted(WORK_ORDER_REF,proof.jobId);
+  await out.markRelayAccepted(WORK_ORDER_REF,proof.jobId);
+  await assert.rejects(()=>out.markRelayAccepted(WORK_ORDER_REF,'job_'+'0'.repeat(64)),{code:'DRIVE_OUTBOX_CORRUPT'});
+  assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:0,remainingCount:0});
+  assert.deepEqual(db.records.get(prefix+WORK_ORDER_REF),record,'an accepted ciphertext is kept unchanged');
+  for(let i=100;i<140;i++)db.records.set(prefix+refAt(i),{key:prefix+refAt(i)});
+  assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:32,remainingCount:8});
+});

@@ -178,6 +178,105 @@ test('pagehide invalidates a pending activation and clears only its late provide
   assert.equal(sandbox.DriveRelaySendUi.createButton(ref), null);
 });
 
+// Enough DOM for the unsent section; the base double only knows buttons.
+function loadWithDom() {
+  const loaded = load();
+  const makeNode = tag => {
+    const handlers = new Map();
+    const node = { tag, children: [], parentNode: null, className: '', textContent: '', id: '', disabled: false,
+      addEventListener(type, handler) { handlers.set(type, handler); },
+      click: () => handlers.get('click')(),
+      appendChild(child) { child.parentNode = node; node.children.push(child); return child; },
+      insertBefore(child, before) { child.parentNode = node; node.children.splice(node.children.indexOf(before), 0, child); },
+      remove() { node.parentNode.children.splice(node.parentNode.children.indexOf(node), 1); node.parentNode = null; }
+    };
+    return node;
+  };
+  const view = makeNode('div'), list = makeNode('div');
+  list.id = 'order-list';
+  view.appendChild(list);
+  loaded.sandbox.document = { createElement: makeNode, getElementById: id => view.children.find(node => node.id === id) || null };
+  const all = node => [node, ...node.children.flatMap(all)];
+  return { ...loaded, view,
+    section: () => view.children.find(node => node.id === 'drive-relay-unsent'),
+    buttons: node => all(node).filter(item => item.tag === 'button'),
+    text: node => all(node).map(item => item.textContent).join('\n') };
+}
+const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise(resolve => setImmediate(resolve)); };
+
+test('returning to the same page after a PDF proves the pairing again and restores the button', async () => {
+  const { sandbox, listeners, toasts } = load();
+  const urls = [];
+  let failure = null;
+  sandbox.DwoFinalIssue = { setIssuedDriveSessionProviderTrial() {} };
+  sandbox.DriveRelaySessionStore = Object.freeze({
+    async activateDeployment(url) {
+      urls.push(url);
+      if (failure) throw failure;
+      return Object.freeze({ dispatch() {} });
+    }
+  });
+  const url = 'https://script.google.com/macros/s/example/exec';
+  const button = () => sandbox.DriveRelaySendUi.createButton(ref);
+
+  listeners.get('pageshow')();
+  await settle();
+  assert.deepEqual(urls, [], 'opening the page must never switch sending on by itself');
+  await sandbox.DriveRelaySendUi.activateDeployment(url);
+  listeners.get('pagehide')();
+  assert.equal(button(), null, 'nothing can be sent while the page is away');
+  listeners.get('pageshow')();
+  await settle();
+  assert.deepEqual(urls, [url, url]);
+  assert.ok(button());
+
+  // Left again before the renewed proof finished, then returned.
+  listeners.get('pagehide')();
+  listeners.get('pageshow')();
+  listeners.get('pagehide')();
+  await settle();
+  assert.equal(button(), null);
+  listeners.get('pageshow')();
+  await settle();
+  assert.ok(button());
+  assert.deepEqual(toasts, []);
+
+  listeners.get('pagehide')();
+  failure = new Error('DRIVE_SESSION_CREDENTIAL_MISSING');
+  listeners.get('pageshow')();
+  await settle();
+  assert.equal(button(), null);
+  assert.match(toasts.at(-1).message, /再開できませんでした/);
+});
+
+test('unsent orders from a closed tab are listed without patient data and leave the list once accepted', async () => {
+  const { sandbox, listeners, section, buttons, text } = loadWithDom();
+  let refs = [ref];
+  const sent = [];
+  sandbox.DwoFinalIssue = {
+    setIssuedDriveSessionProviderTrial() {},
+    async listIssuedDriveSessionUnsentTrial() { return { workOrderRefs: refs.slice(), unverifiedCount: 1, remainingCount: 0 }; }
+  };
+  sandbox.DriveRelaySessionStore = Object.freeze({
+    async activateDeployment() {
+      return Object.freeze({ async dispatch(value) { sent.push(value); refs = []; return { status: 'RELAY_REPORTED_ACCEPTED', jobId }; } });
+    }
+  });
+  assert.equal(section(), undefined);
+  await sandbox.DriveRelaySendUi.activateDeployment('https://script.google.com/macros/s/example/exec');
+  await settle();
+  assert.match(text(section()), /指示書ID 123e4567/);
+  assert.match(text(section()), /送信できない記録が 1 件/);
+  assert.equal(buttons(section()).length, 1);
+  await buttons(section())[0].click();
+  await settle();
+  assert.deepEqual(sent, [ref]);
+  assert.equal(buttons(section()).length, 0);
+  listeners.get('pagehide')();
+  await settle();
+  assert.equal(section(), undefined);
+});
+
 test('explicit confirmation reports relay acceptance separately from lab ACK', async () => {
   const { sandbox, state, toasts } = load();
   const calls = [];

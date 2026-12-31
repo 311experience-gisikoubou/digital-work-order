@@ -926,37 +926,44 @@
     }
   }
 
-  // Explicit bounded trial only. The ordinary UI never calls this API.
-  // Resume is read-only; a missing record cannot create another job.
+  function driveOutboxPublicIdentity(s, r) {
+    const jwk = j => {
+      if (!j || j.kty !== 'EC' || j.crv !== 'P-256' ||
+          !/^[A-Za-z0-9_-]{43}$/.test(j.x || '') || !/^[A-Za-z0-9_-]{43}$/.test(j.y || '')) {
+        throw transferPackageError('TRANSFER_DRIVE_BINDING_INVALID');
+      }
+      return [j.kty,j.crv,j.x,j.y];
+    };
+    if (!s || !r || !/^dev_[A-Za-z0-9_-]{1,156}$/.test(s.clinicDeviceId || '') ||
+        !/^sk_[A-Za-z0-9_-]{1,157}$/.test(s.signingKeyId || '') ||
+        !/^rk_[A-Za-z0-9_-]{1,157}$/.test(r.recipientKeyId || '')) {
+      throw transferPackageError('TRANSFER_DRIVE_BINDING_INVALID');
+    }
+    return [s.clinicDeviceId,s.signingKeyId,jwk(s.publicJwk),r.recipientKeyId,jwk(r.publicJwk)];
+  }
+
+  // Ties a ciphertext to the exact issued content and the exact pairing.
+  async function driveOutboxBinding(workOrderRef, snapshot, identity) {
+    return sha256Hex(JSON.stringify([workOrderRef,await sha256Hex(snapshot),identity]));
+  }
+
+  // The send button reaches this only as 'create-signed-recovery', through
+  // dispatchIssuedDriveSessionTrial. Resume is read-only; a missing record
+  // cannot create another job.
   const preparingOutboxRefs = new Set();
   async function prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, mode) {
     const storage = global.ReferenceMediaStorage;
     if (!storage || typeof storage.createDriveOutboxTrial !== 'function' ||
         !['create','resume','create-signed-recovery'].includes(mode)) throw transferPackageError('TRANSFER_DRIVE_OUTBOX_UNAVAILABLE');
     if (preparingOutboxRefs.has(workOrderRef)) throw transferPackageError('TRANSFER_DRIVE_PREPARE_IN_PROGRESS');
-    function publicIdentity() {
-      const s = senderIdentity, r = recipientPublicInfo;
-      const jwk = j => {
-        if (!j || j.kty !== 'EC' || j.crv !== 'P-256' ||
-            !/^[A-Za-z0-9_-]{43}$/.test(j.x || '') || !/^[A-Za-z0-9_-]{43}$/.test(j.y || '')) {
-          throw transferPackageError('TRANSFER_DRIVE_BINDING_INVALID');
-        }
-        return [j.kty,j.crv,j.x,j.y];
-      };
-      if (!s || !r || !/^dev_[A-Za-z0-9_-]{1,156}$/.test(s.clinicDeviceId || '') ||
-          !/^sk_[A-Za-z0-9_-]{1,157}$/.test(s.signingKeyId || '') ||
-          !/^rk_[A-Za-z0-9_-]{1,157}$/.test(r.recipientKeyId || '')) {
-        throw transferPackageError('TRANSFER_DRIVE_BINDING_INVALID');
-      }
-      return [s.clinicDeviceId,s.signingKeyId,jwk(s.publicJwk),r.recipientKeyId,jwk(r.publicJwk)];
-    }
+    const publicIdentity = () => driveOutboxPublicIdentity(senderIdentity, recipientPublicInfo);
     preparingOutboxRefs.add(workOrderRef);
     try {
       const snapshot = snapshotOrderExcludingStatus(await verifyIssuedRefAuthorization(workOrderRef));
       if (typeof snapshot !== 'string') throw transferPackageError('TRANSFER_PACKAGE_NOT_ISSUED');
       const identity = JSON.stringify(publicIdentity());
       const recipientKeyId = recipientPublicInfo.recipientKeyId;
-      const binding = await sha256Hex(JSON.stringify([workOrderRef,await sha256Hex(snapshot),identity]));
+      const binding = await driveOutboxBinding(workOrderRef, snapshot, identity);
       async function assertCurrent() {
         const current = await verifyIssuedRefAuthorization(workOrderRef);
         if (snapshotOrderExcludingStatus(current) !== snapshot || JSON.stringify(publicIdentity()) !== identity) {
@@ -1009,7 +1016,11 @@
   // deletion or UI wiring. A caller-provided status is not a verified receipt.
   // Re-read the existing exact ciphertext; never create a new job on retry.
   async function planIssuedDriveRetryTrial(workOrderRef, senderIdentity, recipientPublicInfo, statusReply) {
-    const body = await prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, 'resume');
+    return decideDriveRetry(
+      await prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, 'resume'), statusReply);
+  }
+
+  function decideDriveRetry(body, statusReply) {
     const pending = { decision: 'KEEP_PENDING', jobId: body.jobId };
     if (!statusReply || typeof statusReply !== 'object' || Array.isArray(statusReply) ||
         Object.keys(statusReply).sort().join('|') !== 'jobId|status' ||
@@ -1070,14 +1081,88 @@
       const current = await readIssuedDriveSessionTrial(provider);
       if (current !== session) throw transferPackageError('TRANSFER_DRIVE_SESSION_CHANGED');
     };
-    return dispatchIssuedDriveOutboxTrial(
-      workOrderRef,
-      session.senderIdentity,
-      session.recipientPublicInfo,
-      session.uploadBearer,
-      session.bridgeCall,
-      assertCurrentSession
-    );
+    const read = () => readSignedDriveOutbox(workOrderRef, session);
+    const result = await dispatchDurableDriveJob(workOrderRef, async () => {
+      try {
+        return await read();
+      } catch (error) {
+        if (!error || error.code !== 'DRIVE_OUTBOX_MISSING') throw error;
+      }
+      // First press for this order. Only an order proven issued in this tab can
+      // create the ciphertext; another tab winning the atomic claim is reused.
+      try {
+        await prepareIssuedDriveOutboxTrial(workOrderRef, session.senderIdentity,
+          session.recipientPublicInfo, 'create-signed-recovery');
+      } catch (error) {
+        if (!error || error.code !== 'DRIVE_OUTBOX_EXISTS') throw error;
+      }
+      await assertCurrentSession();
+      return read();
+    }, read, session.uploadBearer, session.bridgeCall, assertCurrentSession);
+    if (result.status === 'RELAY_REPORTED_ACCEPTED') {
+      // Best effort: without this note the order merely stays in the unsent list,
+      // where another press asks the relay first and never uploads twice.
+      try {
+        await signedDriveOutbox('markRelayAccepted').markRelayAccepted(workOrderRef, result.jobId);
+      } catch (_) { /* keep it listed */ }
+    }
+    return result;
+  }
+
+  function signedDriveOutbox(method) {
+    const storage = global.ReferenceMediaStorage;
+    const outbox = storage && typeof storage.createDriveOutboxTrial === 'function'
+      ? storage.createDriveOutboxTrial(global) : null;
+    if (!outbox || typeof outbox[method] !== 'function') {
+      throw transferPackageError('TRANSFER_DRIVE_OUTBOX_UNAVAILABLE');
+    }
+    return outbox;
+  }
+
+  function sessionPublicPairing(session) {
+    const s = session.senderIdentity, r = session.recipientPublicInfo;
+    return {
+      sender: { clinicDeviceId: s.clinicDeviceId, signingKeyId: s.signingKeyId, publicJwk: s.publicJwk },
+      recipient: { recipientKeyId: r.recipientKeyId, publicJwk: r.publicJwk }
+    };
+  }
+
+  // While the order is still open here, its current content must match the
+  // ciphertext. Once its tab is gone there is nothing left to compare, so the
+  // record is accepted on this device's own signature and current pairing alone.
+  async function readSignedDriveOutbox(workOrderRef, session) {
+    if (typeof workOrderRef !== 'string' || !WORK_ORDER_REF_PATTERN.test(workOrderRef)) {
+      throw transferPackageError('TRANSFER_PACKAGE_INVALID_REF');
+    }
+    const outbox = signedDriveOutbox('resumeSignedRecovery');
+    let binding = null;
+    if (issuedWorkOrderRefs.has(workOrderRef) || isOrderOpenHere(workOrderRef)) {
+      const snapshot = snapshotOrderExcludingStatus(await verifyIssuedRefAuthorization(workOrderRef));
+      if (typeof snapshot !== 'string') throw transferPackageError('TRANSFER_PACKAGE_NOT_ISSUED');
+      binding = await driveOutboxBinding(workOrderRef, snapshot,
+        JSON.stringify(driveOutboxPublicIdentity(session.senderIdentity, session.recipientPublicInfo)));
+    }
+    return outbox.resumeSignedRecovery(workOrderRef, sessionPublicPairing(session), binding);
+  }
+
+  function isOrderOpenHere(workOrderRef) {
+    return Array.isArray(state.orders) &&
+      state.orders.some(order => order && order.workOrderRef === workOrderRef);
+  }
+
+  // Unsent orders whose tab is gone. Orders still open here keep their own button.
+  async function listIssuedDriveSessionUnsentTrial() {
+    const provider = issuedDriveSessionProviderTrial;
+    const session = await readIssuedDriveSessionTrial(provider);
+    const list = await signedDriveOutbox('listUnsentSigned').listUnsentSigned(sessionPublicPairing(session));
+    if (await readIssuedDriveSessionTrial(provider) !== session) {
+      throw transferPackageError('TRANSFER_DRIVE_SESSION_CHANGED');
+    }
+    return {
+      workOrderRefs: list.entries.map(entry => entry.workOrderRef).filter(ref => !isOrderOpenHere(ref)),
+      unverifiedCount: list.unverifiedCount,
+      remainingCount: list.remainingCount
+    };
   }
 
   if (typeof global.addEventListener === 'function') {
@@ -1090,6 +1175,11 @@
   // then may upload only the exact ciphertext already committed to the outbox.
   const dispatchingDriveRefs = new Set();
   async function dispatchIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, uploadBearer, bridgeCall, sessionGuard) {
+    const read = () => prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, 'resume');
+    return dispatchDurableDriveJob(workOrderRef, read, read, uploadBearer, bridgeCall, sessionGuard);
+  }
+
+  async function dispatchDurableDriveJob(workOrderRef, openDurable, readDurable, uploadBearer, bridgeCall, sessionGuard) {
     const transport = global.MediaRelayTransport;
     if (!transport || typeof transport.canonicalJson !== 'function' || typeof bridgeCall !== 'function') {
       throw transferPackageError('TRANSFER_DRIVE_CONNECTOR_UNAVAILABLE');
@@ -1103,7 +1193,7 @@
     dispatchingDriveRefs.add(workOrderRef);
     try {
       if (sessionGuard) await sessionGuard();
-      const durable = await prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, 'resume');
+      const durable = await openDurable();
       const wire = transport.canonicalJson(durable);
       const pending = { status: 'KEEP_PENDING', jobId: durable.jobId };
       let statusReply;
@@ -1118,7 +1208,7 @@
         return pending;
       }
       if (sessionGuard) await sessionGuard();
-      const plan = await planIssuedDriveRetryTrial(workOrderRef, senderIdentity, recipientPublicInfo, statusReply);
+      const plan = decideDriveRetry(await readDurable(), statusReply);
       if (plan.decision === 'RELAY_REPORTED_ACCEPTED') {
         return { status: 'RELAY_REPORTED_ACCEPTED', jobId: durable.jobId };
       }
@@ -1126,7 +1216,7 @@
 
       // Re-read after the status await. A pairing change, issued-order change,
       // outbox mutation or replacement must stop before any put.
-      const current = await prepareIssuedDriveOutboxTrial(workOrderRef, senderIdentity, recipientPublicInfo, 'resume');
+      const current = await readDurable();
       if (transport.canonicalJson(current) !== wire || transport.canonicalJson(plan.body) !== wire) {
         throw transferPackageError('TRANSFER_DRIVE_CONNECTOR_CHANGED');
       }
@@ -1187,6 +1277,7 @@
     dispatchIssuedDriveOutboxTrial,
     setIssuedDriveSessionProviderTrial,
     dispatchIssuedDriveSessionTrial,
+    listIssuedDriveSessionUnsentTrial,
     refreshIssuedTransferState
   };
 })(globalThis);

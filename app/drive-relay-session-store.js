@@ -5,7 +5,9 @@
   // every D1/D2/probe database and stores one add-only paired record containing
   // both the existing non-extractable sender key and the provisional bearer.
   // It never selects an endpoint, starts automatically, rotates, revokes, or
-  // deletes. Pairing and dispatch require an explicit caller-supplied bridge.
+  // deletes. An unfinished pairing whose offer has expired may take a fresh
+  // offer, but keeps its sender key and bearer. Pairing and dispatch require an
+  // explicit caller-supplied bridge.
   const DB_NAME = 'dwo_drive_relay_session_v1';
   const DB_VERSION = 2;
   const STORE = 'credentials';
@@ -183,7 +185,21 @@
     } finally { db.close(); }
   }
 
-  async function preparePairingCredential(input) {
+  // The relay may have registered this device although its reply was lost, and it
+  // refuses any other key or bearer from then on. A retry therefore swaps only the
+  // expired offer and keeps the stored identity, whatever identity the caller made.
+  function renewExpiredPairing(existing, candidate, now) {
+    if (existing.status !== 'pairing' || now <= existing.pairingOffer.expiresAt ||
+        now > candidate.pairingOffer.expiresAt) return null;
+    return Object.assign({}, existing, {
+      recipientKeyId: candidate.recipientKeyId,
+      recipientPublicJwk: candidate.recipientPublicJwk,
+      pairingOffer: candidate.pairingOffer
+    });
+  }
+
+  async function preparePairingCredential(input, options) {
+    const now = options && typeof options.now === 'function' ? options.now() : Date.now();
     const candidate = candidateRecord(input);
     await validateRecord(candidate);
     const db = await openDb();
@@ -197,12 +213,17 @@
         request.onsuccess = () => {
           const existing = request.result || null;
           if (existing) {
-            if (!samePublicCredential(existing, candidate)) {
+            if (samePublicCredential(existing, candidate)) {
+              result = existing;
+              return;
+            }
+            result = renewExpiredPairing(existing, candidate, now);
+            if (!result) {
               reject(fail('DRIVE_SESSION_CREDENTIAL_CONFLICT'));
               try { tx.abort(); } catch (_) {}
               return;
             }
-            result = existing;
+            store.put(result);
           } else {
             result = candidate;
             store.add(candidate);
@@ -307,7 +328,7 @@
   }
 
   async function beginPairingCredential(input, bridgeCall, options) {
-    const record = await preparePairingCredential(input);
+    const record = await preparePairingCredential(input, options);
     return completePairing(record, bridgeCall, options);
   }
 
