@@ -545,6 +545,20 @@
           };
         }, true);
       },
+      // Replaces `record` only while `allowed` accepts what is stored at `witnessKey`,
+      // decided inside the same transaction as the write.
+      replaceDriveOutboxIf(record, witnessKey, allowed) {
+        return run([STORE_SETTINGS], 'readwrite', (tx, set, fail) => {
+          const store = tx.objectStore(STORE_SETTINGS), req = store.get(witnessKey);
+          req.onsuccess = () => {
+            try {
+              const replaced = allowed(req.result);
+              if (replaced) store.put(record);
+              set(replaced);
+            } catch (error) { fail(error); }
+          };
+        }, true);
+      },
       putAttachment(meta) {
         return run([STORE_ATTACHMENTS], 'readwrite', tx => { tx.objectStore(STORE_ATTACHMENTS).put(meta); });
       },
@@ -717,8 +731,11 @@
         if (!isValidWorkOrderRef(ref) || !/^job_[0-9a-f]{64}$/.test(jobId || '')) {
           throw makeError('DRIVE_OUTBOX_BINDING_INVALID');
         }
-        const result = await store.claimDriveOutbox({key:acceptedPrefix + ref,version:acceptedVersion,jobId});
-        if (result.record.version !== acceptedVersion || result.record.jobId !== jobId) {
+        const note = {key:acceptedPrefix + ref,version:acceptedVersion,jobId};
+        const { record } = await store.claimDriveOutbox(note);
+        if (record.version === acceptedVersion && record.jobId === jobId) return;
+        // A contradicting note is wrong only if this job is the stored ciphertext's.
+        if (!await store.replaceDriveOutboxIf(note, prefix + ref, stored => namesStoredJob(note, stored))) {
           throw makeError('DRIVE_OUTBOX_CORRUPT');
         }
       },

@@ -1221,6 +1221,8 @@
       const durable = (await openDurable()).body;
       const wire = transport.canonicalJson(durable);
       const pending = { status: 'KEEP_PENDING', jobId: durable.jobId };
+      // Reading the ciphertext takes time; the page may have been left meanwhile.
+      if (assertSessionNow) assertSessionNow();
       let statusReply;
       try {
         statusReply = await bridgeCall('getSyntheticJobStatus', {
