@@ -484,18 +484,27 @@
     }
 
     // 1 transaction内の処理を実行し、transaction完了で解決する。
-    async function run(storeNames, mode, work) {
+    async function run(storeNames, mode, work, strictDurability = false) {
       const db = await open();
       return new Promise((resolve, reject) => {
         let tx;
         let result;
         try {
-          tx = db.transaction(storeNames, mode);
+          tx = strictDurability
+            ? db.transaction(storeNames, mode, { durability: 'strict' })
+            : db.transaction(storeNames, mode);
         } catch (error) { reject(error); return; }
         tx.oncomplete = () => resolve(result);
         tx.onerror = () => reject(tx.error || new Error('idb-tx-error'));
         tx.onabort = () => reject(tx.error || new Error('idb-tx-abort'));
         try {
+          // This checks the requested hint, not physical disk persistence.
+          if (strictDurability && tx.durability !== 'strict') {
+            // Reject with the precise reason even if the abort callback fires immediately.
+            reject(makeError('DRIVE_OUTBOX_STRICT_UNAVAILABLE'));
+            try { tx.abort(); } catch (_) { /* already ended */ }
+            return;
+          }
           work(tx, value => { result = value; }, error => { try { tx.abort(); } catch (_) { /* 既に終了 */ } reject(error); });
         } catch (error) {
           try { tx.abort(); } catch (_) { /* 既に終了 */ }
@@ -505,6 +514,51 @@
     }
 
     return {
+      readDriveOutbox(key) {
+        return run([STORE_SETTINGS], 'readonly', (tx, set) => {
+          const req = tx.objectStore(STORE_SETTINGS).get(key);
+          req.onsuccess = () => set(req.result);
+        });
+      },
+      listDriveOutboxKeys(prefix, count) {
+        if (!env.IDBKeyRange || typeof env.IDBKeyRange.bound !== 'function') {
+          return Promise.reject(makeError('DRIVE_OUTBOX_LIST_UNAVAILABLE'));
+        }
+        return run([STORE_SETTINGS], 'readonly', (tx, set) => {
+          const range = env.IDBKeyRange.bound(prefix, prefix + '\uffff');
+          const req = tx.objectStore(STORE_SETTINGS).getAllKeys(range, count);
+          req.onsuccess = () => set(req.result);
+        });
+      },
+      claimDriveOutbox(record) {
+        return run([STORE_SETTINGS], 'readwrite', (tx, set, fail) => {
+          const store = tx.objectStore(STORE_SETTINGS), req = store.get(record.key);
+          req.onsuccess = () => {
+            try {
+              if (req.result !== undefined) {
+                set({ created: false, record: req.result });
+                return;
+              }
+              store.add(record);
+              set({ created: true, record });
+            } catch (error) { fail(error); }
+          };
+        }, true);
+      },
+      // Replaces `record` only while `allowed` accepts what is stored at `witnessKey`,
+      // decided inside the same transaction as the write.
+      replaceDriveOutboxIf(record, witnessKey, allowed) {
+        return run([STORE_SETTINGS], 'readwrite', (tx, set, fail) => {
+          const store = tx.objectStore(STORE_SETTINGS), req = store.get(witnessKey);
+          req.onsuccess = () => {
+            try {
+              const replaced = allowed(req.result);
+              if (replaced) store.put(record);
+              set(replaced);
+            } catch (error) { fail(error); }
+          };
+        }, true);
+      },
       putAttachment(meta) {
         return run([STORE_ATTACHMENTS], 'readwrite', tx => { tx.objectStore(STORE_ATTACHMENTS).put(meta); });
       },
@@ -540,6 +594,228 @@
     };
   }
 
+  // Bounded synthetic-only outbox trial. Reuses the existing settings store;
+  // no new database, migration, bearer, private key, send, ACK or deletion.
+  // A committed transaction is not proof of survival after browser eviction.
+  function createDriveOutboxTrial(env) {
+    const scope = env || global, transport = scope.MediaRelayTransport;
+    if (!scope.indexedDB || !scope.crypto || !scope.crypto.subtle || !transport ||
+        typeof transport.verifyDriveRelayBody !== 'function' || typeof transport.canonicalJson !== 'function') {
+      throw makeError('DRIVE_OUTBOX_UNAVAILABLE');
+    }
+    const store = createIndexedDbMetaStore(scope);
+    const version = 'dwo-drive-outbox-trial-v1', prefix = version + ':';
+    const hex = /^[0-9a-f]{64}$/;
+    const digest = async value => Array.from(new Uint8Array(await scope.crypto.subtle.digest(
+      'SHA-256', new TextEncoder().encode(value))), b => b.toString(16).padStart(2,'0')).join('');
+    function checkBinding(ref, bindingSha256, recipientKeyId) {
+      if (!isValidWorkOrderRef(ref) || typeof bindingSha256 !== 'string' ||
+          !hex.test(bindingSha256) || typeof recipientKeyId !== 'string' ||
+          !/^rk_[A-Za-z0-9_-]{1,157}$/.test(recipientKeyId)) throw makeError('DRIVE_OUTBOX_BINDING_INVALID');
+      return prefix + ref;
+    }
+    const recordDigest = r => digest(JSON.stringify([r.version,r.key,r.bindingSha256,r.wireSha256,r.planSha256]));
+    async function verifyRecord(record, key, ref, bindingSha256, recipientKeyId) {
+      if (!record || typeof record !== 'object' || Array.isArray(record) ||
+          Object.keys(record).sort().join('|') !== 'bindingSha256|key|planSha256|recordSha256|version|wire|wireSha256' ||
+          record.key !== key || record.version !== version ||
+          !hex.test(record.bindingSha256 || '') || !hex.test(record.wireSha256 || '') ||
+          !hex.test(record.planSha256 || '') || !hex.test(record.recordSha256 || '') ||
+          typeof record.wire !== 'string' || record.wire.length > 2 * 1024 * 1024 ||
+          await digest(record.wire) !== record.wireSha256 ||
+          await recordDigest(record) !== record.recordSha256) throw makeError('DRIVE_OUTBOX_CORRUPT');
+      if (record.bindingSha256 !== bindingSha256) throw makeError('DRIVE_OUTBOX_BINDING_CONFLICT');
+      let body;
+      try {
+        body = await transport.verifyDriveRelayBody(JSON.parse(record.wire), ref, recipientKeyId, { crypto: scope.crypto });
+        if (body.planSha256 !== record.planSha256 || transport.canonicalJson(body) !== record.wire) throw Error('mismatch');
+      } catch (_) { throw makeError('DRIVE_OUTBOX_CORRUPT'); }
+      return body;
+    }
+
+    // Same ref key as v1: signed and unsigned records cannot coexist.
+    // The caller must supply independently restored current trusted public pairing.
+    // This synthetic trial detects corruption; it grants no send authority.
+    const signedVersion = 'dwo-signed-recovery-trial-v1';
+    function recoveryCrypto() {
+      const api = scope.MediaTransferCrypto;
+      if (!api || typeof api.signDriveRecoveryTrial !== 'function' ||
+          typeof api.verifyDriveRecoveryTrial !== 'function') throw makeError('DRIVE_OUTBOX_UNAVAILABLE');
+      return api;
+    }
+    function capturePairing(pairing) {
+      if (!pairing || !pairing.sender || !pairing.recipient) throw makeError('DRIVE_OUTBOX_BINDING_INVALID');
+      const s = pairing.sender, r = pairing.recipient;
+      // Explicit public-only projection, never store key material in the outbox.
+      const pub = j => {
+        if (!j || Object.keys(j).sort().join('|') !== 'crv|kty|x|y') throw makeError('DRIVE_OUTBOX_BINDING_INVALID');
+        return { kty:j.kty, crv:j.crv, x:j.x, y:j.y };
+      };
+      return { sender:{clinicDeviceId:s.clinicDeviceId, signingKeyId:s.signingKeyId, publicJwk:pub(s.publicJwk)},
+        recipient:{recipientKeyId:r.recipientKeyId, publicJwk:pub(r.publicJwk)} };
+    }
+    async function openSignedRecord(record, key, ref, pairing) {
+      const invalid = () => makeError('DRIVE_OUTBOX_SIGNED_RECOVERY_INVALID');
+      if (!record || typeof record !== 'object' || Array.isArray(record) ||
+          Object.keys(record).sort().join('|') !== 'bindingSha256|key|planSha256|signature|version|wire|wireSha256' ||
+          record.key !== key || record.version !== signedVersion ||
+          typeof record.bindingSha256 !== 'string' || !hex.test(record.bindingSha256) ||
+          typeof record.wireSha256 !== 'string' || !hex.test(record.wireSha256) ||
+          typeof record.planSha256 !== 'string' || !hex.test(record.planSha256) ||
+          typeof record.wire !== 'string' || record.wire.length > 2 * 1024 * 1024 ||
+          await digest(record.wire) !== record.wireSha256) throw invalid();
+      try {
+        if (!await recoveryCrypto().verifyDriveRecoveryTrial(ref,record.bindingSha256,record.wireSha256,
+          pairing,record.signature,{crypto:scope.crypto})) throw invalid();
+        const body = await transport.verifyDriveRelayBody(JSON.parse(record.wire),ref,pairing.recipient.recipientKeyId,{crypto:scope.crypto});
+        if (body.planSha256 !== record.planSha256 || transport.canonicalJson(body) !== record.wire) throw invalid();
+        return body;
+      } catch (_) { throw invalid(); }
+    }
+    async function verifySignedRecord(record, key, ref, pairing) {
+      const body = await openSignedRecord(record, key, ref, pairing);
+      return { status:'RECOVERY_PENDING_ONLY',jobId:body.jobId,wireSha256:record.wireSha256 };
+    }
+    // Written only after the relay itself reported the exact job. It hides the
+    // ref from the unsent list; it is not a lab receipt and deletes nothing.
+    const acceptedVersion = 'dwo-drive-relay-accepted-v1', acceptedPrefix = acceptedVersion + ':';
+    function namesStoredJob(note, record) {
+      if (!note || note.version !== acceptedVersion || !/^job_[0-9a-f]{64}$/.test(note.jobId || '')) return false;
+      try { return JSON.parse(record.wire).jobId === note.jobId; } catch (_) { return false; }
+    }
+
+    return {
+
+      // Complete the signature BEFORE opening the strict add transaction.
+      // No second write, no legacy promotion, no retry generation or send.
+      async claimSignedRecovery(ref,bindingSha256,senderIdentity,recipientPublicInfo,body) {
+        const pairing = capturePairing({sender:senderIdentity,recipient:recipientPublicInfo});
+        const key = checkBinding(ref,bindingSha256,pairing.recipient.recipientKeyId);
+        const verified = await transport.verifyDriveRelayBody(body,ref,pairing.recipient.recipientKeyId,{crypto:scope.crypto});
+        const wire = transport.canonicalJson(verified);
+        const record = {key,version:signedVersion,bindingSha256,wire,wireSha256:await digest(wire),planSha256:verified.planSha256};
+        record.signature = await recoveryCrypto().signDriveRecoveryTrial(ref,bindingSha256,record.wireSha256,
+          pairing,senderIdentity.privateKey,{crypto:scope.crypto});
+        const expected = await verifySignedRecord(record,key,ref,pairing);
+        const result = await store.claimDriveOutbox(record);
+        if (!result.created) throw makeError('DRIVE_OUTBOX_EXISTS');
+        const persisted = await store.readDriveOutbox(key);
+        const restored = await verifySignedRecord(persisted,key,ref,pairing);
+        if (transport.canonicalJson(persisted) !== transport.canonicalJson(record) ||
+            restored.wireSha256 !== expected.wireSha256) throw makeError('DRIVE_OUTBOX_SIGNED_RECOVERY_INVALID');
+        return restored;
+      },
+      async inspectSignedRecovery(ref,trustedPairing) {
+        const pairing = capturePairing(trustedPairing);
+        const key = checkBinding(ref,'0'.repeat(64),pairing.recipient.recipientKeyId);
+        const record = await store.readDriveOutbox(key);
+        if (record === undefined) throw makeError('DRIVE_OUTBOX_MISSING');
+        return verifySignedRecord(record,key,ref,pairing);
+      },
+      // Exact durable ciphertext for the one current pairing. bindingSha256 is the
+      // binding of the order still open in this document, or null when that
+      // document is gone and only this device's own signature can vouch for it.
+      async resumeSignedRecovery(ref,trustedPairing,bindingSha256) {
+        const pairing = capturePairing(trustedPairing);
+        const key = checkBinding(ref,bindingSha256 === null ? '0'.repeat(64) : bindingSha256,
+          pairing.recipient.recipientKeyId);
+        const record = await store.readDriveOutbox(key);
+        if (record === undefined) throw makeError('DRIVE_OUTBOX_MISSING');
+        const body = await openSignedRecord(record,key,ref,pairing);
+        if (bindingSha256 !== null && record.bindingSha256 !== bindingSha256) {
+          throw makeError('DRIVE_OUTBOX_BINDING_CONFLICT');
+        }
+        return body;
+      },
+      async markRelayAccepted(ref,jobId) {
+        if (!isValidWorkOrderRef(ref) || !/^job_[0-9a-f]{64}$/.test(jobId || '')) {
+          throw makeError('DRIVE_OUTBOX_BINDING_INVALID');
+        }
+        const note = {key:acceptedPrefix + ref,version:acceptedVersion,jobId};
+        const { record } = await store.claimDriveOutbox(note);
+        if (record.version === acceptedVersion && record.jobId === jobId) return;
+        // A contradicting note is wrong only if this job is the stored ciphertext's.
+        if (!await store.replaceDriveOutboxIf(note, prefix + ref, stored => namesStoredJob(note, stored))) {
+          throw makeError('DRIVE_OUTBOX_CORRUPT');
+        }
+      },
+      // Unsent inventory for the send screen: opaque refs only. An accepted note
+      // hides a ref only when it names the job of the ciphertext stored here.
+      // Accepted and unverifiable records never use up the sendable entries.
+      async listUnsentSigned(trustedPairing) {
+        const pairing = capturePairing(trustedPairing);
+        recoveryCrypto();
+        const maxKeys = 5000, maxEntries = 32;
+        const [keys, acceptedKeys] = await Promise.all([
+          store.listDriveOutboxKeys(prefix, maxKeys + 1),
+          store.listDriveOutboxKeys(acceptedPrefix, maxKeys + 1)
+        ]);
+        if (keys.length > maxKeys || acceptedKeys.length > maxKeys) throw makeError('DRIVE_OUTBOX_LIST_LIMIT');
+        const accepted = new Set(acceptedKeys.map(key => key.slice(acceptedPrefix.length)));
+        const entries = [];
+        let unverifiedCount = 0, remainingCount = 0;
+        for (const key of keys) {
+          const ref = key.slice(prefix.length), full = entries.length >= maxEntries;
+          if (full && !accepted.has(ref)) { remainingCount++; continue; }
+          try {
+            const record = await store.readDriveOutbox(key);
+            if (accepted.has(ref) && namesStoredJob(await store.readDriveOutbox(acceptedPrefix + ref), record)) continue;
+            if (full) { remainingCount++; continue; }
+            entries.push({workOrderRef:ref,jobId:(await verifySignedRecord(record, key, ref, pairing)).jobId});
+          } catch (_) { unverifiedCount++; }
+        }
+        return {entries,unverifiedCount,remainingCount};
+      },
+      // Bounded synthetic discovery: no page-session storage, plaintext, mutation or send.
+      // Never truncate silently or present an unverified entry as recoverable.
+      async listSignedRecovery(trustedPairing) {
+        const pairing = capturePairing(trustedPairing);
+        recoveryCrypto();
+        const max = 32;
+        const keys = await store.listDriveOutboxKeys(prefix, max + 1);
+        if (!Array.isArray(keys) || keys.length > max) throw makeError('DRIVE_OUTBOX_LIST_LIMIT');
+        const entries = [];
+        let unverifiedCount = 0;
+        for (const key of keys) {
+          if (typeof key !== 'string' || !key.startsWith(prefix) || !isValidWorkOrderRef(key.slice(prefix.length))) {
+            unverifiedCount++;
+            continue;
+          }
+          const ref = key.slice(prefix.length);
+          const record = await store.readDriveOutbox(key);
+          try {
+            const verified = await verifySignedRecord(record, key, ref, pairing);
+            entries.push({workOrderRef:ref, ...verified});
+          } catch (_) { unverifiedCount++; }
+        }
+        return {status:unverifiedCount ? 'RECOVERY_LIST_INCOMPLETE' : 'RECOVERY_PENDING_LIST',
+          entries, unverifiedCount};
+      },
+      async claim(ref, bindingSha256, recipientKeyId, body) {
+        const key = checkBinding(ref, bindingSha256, recipientKeyId);
+        const verified = await transport.verifyDriveRelayBody(body, ref, recipientKeyId, { crypto: scope.crypto });
+        const wire = transport.canonicalJson(verified);
+        const record = { key, version, bindingSha256, wire, wireSha256: await digest(wire),
+          planSha256: verified.planSha256 };
+        record.recordSha256 = await recordDigest(record);
+        const result = await store.claimDriveOutbox(record);
+        const existing = await verifyRecord(result.record, key, ref, bindingSha256, recipientKeyId);
+        if (!result.created) throw makeError('DRIVE_OUTBOX_EXISTS');
+        // Re-read committed bytes. Never fall back to a newly generated job.
+        const persisted = await store.readDriveOutbox(key);
+        const restored = await verifyRecord(persisted, key, ref, bindingSha256, recipientKeyId);
+        if (transport.canonicalJson(restored) !== transport.canonicalJson(existing)) throw makeError('DRIVE_OUTBOX_CORRUPT');
+        return restored;
+      },
+      async resume(ref, bindingSha256, recipientKeyId) {
+        const key = checkBinding(ref, bindingSha256, recipientKeyId);
+        const record = await store.readDriveOutbox(key);
+        if (record === undefined) throw makeError('DRIVE_OUTBOX_MISSING');
+        return verifyRecord(record, key, ref, bindingSha256, recipientKeyId);
+      }
+    };
+  }
+
   function createBrowserPersistence(env) {
     const scope = env || global;
     if (!scope.indexedDB) return createUnavailablePersistence('indexeddb-unsupported');
@@ -563,7 +839,7 @@
     isValidMetadata, metadataProblem, buildMetadata, rebindMetadata, rebindMetadataToDraft,
     newAttachmentId, newDraftRef, opfsPathFor,
     createMemoryBlobStore, createMemoryMetaStore, createPersistence, createUnavailablePersistence,
-    supportsOpfs, createBrowserPersistence
+    supportsOpfs, createBrowserPersistence, createDriveOutboxTrial
   };
   global.ReferenceMediaStorage = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
