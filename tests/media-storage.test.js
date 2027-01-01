@@ -800,6 +800,10 @@ function makeOutboxTrialDb({ failAdd = false, strictUnavailable = false } = {}) 
             if (records.has(record.key) || staged.has(record.key)) throw Error('ConstraintError');
             staged.set(record.key,structuredClone(record)); return record.key;
           });
+        },
+        put(record) {
+          assert.equal(mode, 'readwrite');
+          return request(() => { staged.set(record.key,structuredClone(record)); return record.key; });
         }
       };
     };
@@ -1033,4 +1037,36 @@ test('audit 4: the list shows 32 sendable orders and counts the rest, wherever u
   assert.deepEqual(list.entries.map(entry=>entry.workOrderRef),Array.from({length:32},(_,i)=>refAt(1,i)));
   assert.equal(list.unverifiedCount,40);
   assert.equal(list.remainingCount,2);
+});
+
+test('audit 7: a wrong accepted note is replaced only by the job of the stored ciphertext',async()=>{
+  const f=await outboxTrialFixture(), db=makeOutboxTrialDb();
+  const env={indexedDB:db.indexedDB,IDBKeyRange:{bound:(lower,upper)=>({lower,upper})},
+    crypto:webcrypto,MediaRelayTransport:f.R,MediaTransferCrypto:f.C};
+  const pairing={sender:{clinicDeviceId:f.sender.clinicDeviceId,signingKeyId:f.sender.signingKeyId,publicJwk:f.sender.publicJwk},
+    recipient:{recipientKeyId:f.recipient.recipientKeyId,publicJwk:f.recipient.publicJwk}};
+  const out=S.createDriveOutboxTrial(env), version='dwo-drive-relay-accepted-v1', note=version+':'+WORK_ORDER_REF;
+  const outboxKey='dwo-drive-outbox-trial-v1:'+WORK_ORDER_REF, other='job_'+'0'.repeat(64);
+  const proof=await out.claimSignedRecovery(WORK_ORDER_REF,f.binding,f.sender,f.recipient,f.body);
+  const ciphertext=structuredClone(db.records.get(outboxKey)), good={key:note,version,jobId:proof.jobId};
+  for(const bad of [{jobId:other},{jobId:undefined},{version:'other'}]){
+    db.records.set(note,{...good,...bad});
+    await out.markRelayAccepted(WORK_ORDER_REF,proof.jobId);
+    assert.deepEqual(db.records.get(note),good);
+    assert.deepEqual(await out.listUnsentSigned(pairing),{entries:[],unverifiedCount:0,remainingCount:0});
+  }
+  // A job that is not the stored one can never replace a note, right or wrong.
+  await assert.rejects(()=>out.markRelayAccepted(WORK_ORDER_REF,other),{code:'DRIVE_OUTBOX_CORRUPT'});
+  assert.deepEqual(db.records.get(note),good);
+  const third={...good,jobId:'job_'+'1'.repeat(64)};
+  db.records.set(note,third);
+  await assert.rejects(()=>out.markRelayAccepted(WORK_ORDER_REF,other),{code:'DRIVE_OUTBOX_CORRUPT'});
+  assert.deepEqual(db.records.get(note),third);
+  assert.deepEqual(db.records.get(outboxKey),ciphertext,'the ciphertext is never touched');
+  // Without a readable ciphertext nothing vouches for the job, so the note stays.
+  for(const damaged of [undefined,{...ciphertext,wire:'{'}]){
+    if(damaged) db.records.set(outboxKey,damaged); else db.records.delete(outboxKey);
+    await assert.rejects(()=>out.markRelayAccepted(WORK_ORDER_REF,proof.jobId),{code:'DRIVE_OUTBOX_CORRUPT'});
+    assert.deepEqual(db.records.get(note),third);
+  }
 });

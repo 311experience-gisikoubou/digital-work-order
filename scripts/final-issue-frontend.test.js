@@ -2015,6 +2015,7 @@ function makeSettingsDatabase() {
     tx.objectStore = () => ({
       get: key => request(() => structuredClone(records.get(key))),
       add: record => request(() => { records.set(record.key, structuredClone(record)); }),
+      put: record => request(() => { records.set(record.key, structuredClone(record)); }),
       getAllKeys: (range, count) => request(() => [...records.keys()]
         .filter(key => key >= range.lower && key <= range.upper).sort().slice(0, count))
     });
@@ -2266,7 +2267,8 @@ async function openWithOneUnsentOrder() {
   await closed.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef);
   relay.failStatus = false;
   const reopened = openSendPage(database, provider);
-  return { database, ref: closed.workOrderRef,
+  return { database, relay, ref: closed.workOrderRef,
+    send: () => reopened.dwoFinalIssue.dispatchIssuedDriveSessionTrial(closed.workOrderRef),
     list: async () => JSON.parse(JSON.stringify(await reopened.dwoFinalIssue.listIssuedDriveSessionUnsentTrial())) };
 }
 
@@ -2284,6 +2286,74 @@ test('audit 4: unreadable records never use up the places of sendable orders', a
     database.records.set(key, { key });
   }
   assert.deepEqual(await list(), { workOrderRefs: [ref], unverifiedCount: 32, remainingCount: 0 });
+});
+
+test('audit 7: an order leaves the unsent list once accepted, even over a wrong acceptance note', async () => {
+  const wrongNote = ref => {
+    const key = 'dwo-drive-relay-accepted-v1:' + ref;
+    return [key, { key, version: 'dwo-drive-relay-accepted-v1', jobId: 'job_' + '0'.repeat(64) }];
+  };
+  const empty = { workOrderRefs: [], unverifiedCount: 0, remainingCount: 0 };
+  const { database, relay, ref, list, send } = await openWithOneUnsentOrder();
+  database.records.set(...wrongNote(ref));
+  assert.equal((await send()).status, 'RELAY_REPORTED_ACCEPTED');
+  assert.deepEqual(await list(), empty);
+  // Already accepted by the relay: another press repairs the note without an upload.
+  database.records.set(...wrongNote(ref));
+  assert.equal((await list()).workOrderRefs.length, 1);
+  assert.equal((await send()).status, 'RELAY_REPORTED_ACCEPTED');
+  assert.deepEqual(await list(), empty);
+  assert.equal(relay.calls.filter(action => action === 'putSyntheticJob').length, 1);
+});
+
+test('audit 7: an unconfirmed send never repairs a wrong acceptance note', async () => {
+  const { database, relay, ref, list, send } = await openWithOneUnsentOrder();
+  const key = 'dwo-drive-relay-accepted-v1:' + ref;
+  const wrong = { key, version: 'dwo-drive-relay-accepted-v1', jobId: 'job_' + '0'.repeat(64) };
+  database.records.set(key, wrong);
+  relay.loseNextPutReply = true;
+  assert.equal((await send()).status, 'KEEP_PENDING');
+  assert.deepEqual(database.records.get(key), wrong);
+  assert.deepEqual((await list()).workOrderRefs, [ref]);
+});
+
+test('audit 8: leaving while the stored ciphertext is read starts no status request', async () => {
+  for (const prepare of [reloadedPage, closedTabPage]) {
+    for (let delay = 0; delay <= 20; delay += 1) {
+      const database = makeSettingsDatabase(), pairing = await makeSendFlowPairing();
+      const base = await pairing.provider();
+      let left = false;
+      const calls = [];
+      const session = Object.freeze({ ...base, bridgeCall: (action, payload) => {
+        calls.push({ action, left });
+        return base.bridgeCall(action, payload);
+      } });
+      const { page, ref } = await prepare(database, async () => session);
+      // A stored ciphertext is needed so that the first read is the one under test.
+      if (prepare === reloadedPage) {
+        await page.dwoFinalIssue.prepareIssuedDriveOutboxTrial(ref, session.senderIdentity,
+          session.recipientPublicInfo, 'create-signed-recovery');
+      }
+      const get = database.records.get.bind(database.records);
+      let armed = true;
+      database.records.get = key => {
+        if (armed && key === 'dwo-drive-outbox-trial-v1:' + ref) {
+          armed = false;
+          const step = n => { if (n === 0) { left = true; page.firePagehide(); } else setImmediate(() => step(n - 1)); };
+          step(delay);
+        }
+        return get(key);
+      };
+      let error = null;
+      try { await page.dwoFinalIssue.dispatchIssuedDriveSessionTrial(ref); } catch (reason) { error = reason; }
+      assert.equal(armed, false);
+      assert.ok(calls.every(call => !call.left), 'no relay call after leaving, delay ' + delay);
+      if (delay === 0) {
+        assert.deepEqual(calls, []);
+        assert.equal(error && error.code, 'TRANSFER_DRIVE_SESSION_CHANGED');
+      }
+    }
+  }
 });
 
 test('local issue feedback distinguishes local issuance from lab transfer in every committed outcome', async () => {
