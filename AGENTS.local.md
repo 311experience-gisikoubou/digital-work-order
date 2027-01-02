@@ -19,6 +19,65 @@ This repository contains the digital dental work order application.
 - PDF and print behavior are implemented in the repository.
 - Touch, pointer, and handwriting behavior are implemented in the repository.
 
+## 開発フロー（簡素版）
+
+この節は、このrepositoryでのAI開発フローとマージ条件の正本です（納品・請求アプリで2026-12-01に本人が承認した簡素版を、このrepository向けに直したもの）。共通の`AGENTS.md`・`OPERATIONS.md`・`.agents/skills/`の記載、および本ファイル内の旧手順（「Independent Third-Party Audit」「Roles And Default Flow」）と食い違う場合は、この節を優先します。ただし、次は常に適用します。
+
+- `CORE.md`の「安全の下限」
+- 本ファイルの「Real-Device Preview Identity Gate」「Changes That Usually Need Real-Device UI Checks」「Important Protection Targets」「Repository-Local Git And Work Rules」（force pushは常に禁止）「Human Decision Boundary」
+
+### 流れ（6段階）
+
+1. 依頼・目的確定 — 大きな新機能のときだけ企画書1枚（`project-intake`）を作る。
+2. 着手前の安全確認 — 下の確認リストで行い、結果をPR本文に書く。
+3. 実装 — feature branchで行い、架空データだけを使う。
+4. テスト・必要な実機確認 — 変更の種類に応じて選ぶ。合格済みで対象が変わっていない結果は再利用する。
+5. 独立最終監査 — 実装したAIとは別の製品のAIが、下の「マージ条件」を確認する。
+6. 本人承認・マージ・結果確認。
+
+### 着手前の安全確認（確認リスト）
+
+スクリプトによる証明書類は不要です。
+
+- 正しいrepository・branchで、最新の`main`から作業しているか。既存のPRを続ける場合は、そのPRの最新HEADから作業しているか。
+- 患者情報・実データ・秘密情報に触れないか（このrepositoryは公開されている）。
+- `docs/design.md`と承認済みの画面を変えないか（変える場合は、事前に本人の明示承認を得る）。
+- 外部サービス・有料機能・認証設定の追加や変更がないか（ある場合は事前に調べ、本人へ確認）。
+- 依頼が曖昧で、解釈によって結果が変わる場合は、実装前に質問する。
+
+### マージ条件（この6つだけ）
+
+1. 監査した版とマージする版が一致し、baseが最新であること。PRのHEADは`--match-head-commit <監査済みSHA>`で照合し、監査時のbase SHAと、マージ直前に読み取った最新`main`のSHAが一致することを別に確認する。どちらかが一致しなければマージせず、再監査する。
+2. 必要なテストに合格していること。`main`でも失敗する既知のテストがある場合は、失敗が`main`と同じものだけであることを、テスト名で照合する。
+3. 差分が、依頼と承認済み仕様の範囲内であること。依存関係・保存形式・設定の変更があれば、その理由も確認する。
+4. 画面・PDF・手書きに影響する変更には、実機の証拠があること。
+5. 実データ・秘密情報・患者情報を含まないこと。
+6. 実装したAIとは別の製品のAIによる独立監査がPASSであること（例：Claudeが実装したらGPTが監査）。
+
+### 必須にしないもの
+
+ファイルは削除せず残し、使うかどうかは任意とします。
+
+- `implementation-route-receipt.mjs`等の実装経路の証明、各種receipt、`staged-reality-gate.mjs`・`human-visual-review-gate.mjs`の合格証、`stagnation-watch.mjs`
+- `research-gate.mjs`、`work-start-guard.mjs`、`canonical-contract-gate.mjs`、`human-decision-sync.mjs`（上の確認リストで代替する）
+- `final-pr-audit`の条件のうち、上の「マージ条件」6つ以外のもの
+
+### マージの実行
+
+- 本人がPR番号を示して承認した後、ChatGPT側の既存経路が`gh pr merge <PR> --squash --match-head-commit <監査済みSHA>`で実行する。「次」「進めて」「OK」は承認とみなさない。
+- Claudeはマージしない。
+- 承認後にHEADが変わった場合は、再監査と再承認を行う。
+- このrepositoryはGitHub Pagesが有効なため、`main`への反映が公開ページに及ぶ可能性がある。承認を求めるときに、そのことを書く。
+
+### 必須の関門を増やすとき
+
+- この節の必須項目を追加・強化するには、本人の明示承認が必要です。不具合が起きても、AIが自動で関門を追加しません。
+
+### 共通基盤（ai-dev-foundation）との関係
+
+- 共通基盤からの同期は、本人が再開を決めるまで停止する。同期済みのファイルは残し、編集しない。
+- 共通基盤の版が最新でないことは、作業を止める理由にしない。
+
 ## Basic Verification
 
 - Run `node --check` for changed JavaScript files when applicable.
@@ -98,10 +157,10 @@ Do not expose secrets, tokens, personal information, or production data to an ex
 
 - Do not change already-established automated flows, AI role assignments, or human-confirmation scope based on in-conversation guesses.
 - Default roles for this repository:
-  - Local implementation and local Git operations: Codex
-  - GitHub PR audit and merge management: GPT
-  - Real-device UI/PDF verification and high-risk operation judgment: Human
-- Default flow: preflight → implementation → test-gate → commit/push/PR → final-pr-audit.
+  - Design, implementation and Git work on feature branches: Claude
+  - Independent PR audit, and merge after explicit human approval: GPT
+  - Business decisions, real-device UI/PDF judgment and merge approval: Human
+- Default flow and merge conditions: see 「開発フロー（簡素版）」 above.
 - High-risk operations (merge, deletion, direct changes to `main`, force push, etc.) require human confirmation as described in `AGENTS.md`. For force push specifically, the stricter rule in "Repository-Local Git And Work Rules" above applies in this repository: force push is not permitted even with confirmation.
 - If a decision is NG, UNKNOWN, or not determinable, do not proceed on a guess. Stop and report.
 - AI agents do not auto-update `AGENTS.md`, `AGENTS.local.md`, or `docs/learnings.md`. An AI may propose improvements; changes are applied only after human approval.
